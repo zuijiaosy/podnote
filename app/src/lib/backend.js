@@ -66,11 +66,12 @@ const realApi = {
   },
   /** 中止块级核查(关抽屉/切集时调) */
   cancelResearch: (reqId) => invoke("cancel_research", { reqId }),
-  /** 单集问答:流式事件经 Channel 回调 onEvent;resolve = 整轮完成(reject = 出错/取消) */
-  askEpisode: (id, question, history, onEvent) => {
+  /** 单集问答:流式事件经 Channel 回调 onEvent;resolve = 整轮完成(reject = 出错/取消)
+      cite = 划词追问的引用 {quote, blockText, ts, who},只发所在分块 + 该处转写片段;null = 发全文 */
+  askEpisode: (id, question, history, cite, onEvent) => {
     const channel = new Channel();
     channel.onmessage = onEvent;
-    return invoke("ask_episode", { id, question, history, channel });
+    return invoke("ask_episode", { id, question, history, cite: cite ?? null, channel });
   },
   /** 中止进行中的提问 */
   cancelAsk: (id) => invoke("cancel_ask", { id }),

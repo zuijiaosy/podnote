@@ -1,7 +1,7 @@
 // commands — Tauri 命令层 + 管线运行器 + 事件
 // 事件: "pipeline-progress" { id, stage, status, detail } — AddFlow 五灯与磁带架同源消费
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,8 @@ pub struct AppState {
     pub research_cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// 进行中的问答:episode id → 中止信号;单集同时只允许一个活跃提问
     pub asking: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// 进行中的朗读合成:episode id;重复调用直接返回,不许并发两份 run_tts 互相覆盖 manifest
+    pub synthesizing: Mutex<HashSet<String>>,
 }
 
 // ===== 设置(非敏感项存 settings.json;key 明文存 keys.json,见 CLAUDE.md 密钥取舍) =====
@@ -380,9 +382,38 @@ pub fn get_tts(state: State<AppState>, id: String) -> Option<serde_json::Value> 
     }))
 }
 
+/// 合成占用凭据:Drop 即注销,run_tts 的每条提前 return 都不会把该集永久锁死
+struct SynthGuard {
+    app: AppHandle,
+    id: String,
+}
+impl Drop for SynthGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.app.state::<AppState>().synthesizing.lock() {
+            s.remove(&self.id);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn generate_tts(app: AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn(run_tts(app, id));
+    {
+        let state = app.state::<AppState>();
+        let mut running = state.synthesizing.lock().unwrap();
+        // 已在合成:直接返回,前端照常收 tts-progress 事件(重复 spawn 会两份 run_tts
+        // 各写一次 manifest,把先完成那份的 complete 打回 false)
+        if !running.insert(id.clone()) {
+            return Ok(());
+        }
+    }
+    let guard = SynthGuard {
+        app: app.clone(),
+        id: id.clone(),
+    };
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        run_tts(app, id).await;
+    });
     Ok(())
 }
 
@@ -1156,7 +1187,12 @@ pub fn get_corrections(state: State<AppState>, id: String) -> Vec<correct::Corre
 // ===== 单集问答:转写稿全文 + 多轮历史,流式回答,时间戳吸附,revision 盖戳日志 =====
 
 const QA_PROMPT: &str = include_str!("../../../prompts/qa.md");
-const QA_PROMPT_VERSION: &str = "qa-1";
+/// 划词追问:只发所在分块 + 该处前后的转写片段,不发全文
+const QA_FOCUS_PROMPT: &str = include_str!("../../../prompts/qa_focus.md");
+const QA_PROMPT_VERSION: &str = "qa-2";
+/// 引用窗口:选中处之前 1 分钟、之后 2 分钟(笔记时间戳标的是话题起点,后文比前文更相关)
+const QA_WINDOW_BEFORE: f64 = 60.0;
+const QA_WINDOW_AFTER: f64 = 120.0;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
@@ -1187,6 +1223,19 @@ pub struct QaRef {
     pub sec: f64,
 }
 
+/// 划词追问的引用:选中原文 + 所在笔记分块 + 分块的时间戳/说话人。
+/// 有 ts 才能切转写窗口;没有 ts(一句话、提到的资源)只能退回全文,不许瞎切一段。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaCite {
+    pub quote: String,
+    pub block_text: String,
+    #[serde(default)]
+    pub ts: Option<String>,
+    #[serde(default)]
+    pub who: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QaRound {
@@ -1195,6 +1244,9 @@ pub struct QaRound {
     pub refs: Vec<QaRef>,
     #[serde(default)]
     pub usage: Option<llm::Usage>,
+    /// 本轮的引用(整篇提问为 None);旧日志没有这个字段,反序列化为 None
+    #[serde(default)]
+    pub cite: Option<QaCite>,
     pub revision: QaRevision,
     pub created_at: u64,
 }
@@ -1265,6 +1317,45 @@ fn snap_refs(answer: &str, sent_secs: &[f64]) -> Vec<QaRef> {
     out
 }
 
+/// 组装问答的 system prompt。
+/// 划词追问(cite 带得动时间戳)只发所在分块 + 该处前后的转写片段;
+/// 整篇提问、或引用块没有时间戳(一句话、提到的资源)时退回全文——
+/// 宁可多花 token,也不给模型一段位置错误的转写。
+fn build_qa_system(
+    asr_json: &serde_json::Value,
+    meta: &resolve::EpisodeMeta,
+    cite: Option<&QaCite>,
+) -> String {
+    let focus = cite.and_then(|c| {
+        let ts = c.ts.as_deref().filter(|s| !s.is_empty())?;
+        let sec = note::ts_to_seconds(ts) as f64;
+        let window = asr::to_timed_text_window(
+            asr_json,
+            Some(sec - QA_WINDOW_BEFORE),
+            Some(sec + QA_WINDOW_AFTER),
+        );
+        // 窗口切空了(时间戳对不上转写)也退回全文
+        if window.trim().is_empty() {
+            return None;
+        }
+        let where_ = match c.who.as_deref().filter(|s| !s.is_empty()) {
+            Some(who) => format!("{ts} · {who}"),
+            None => ts.to_string(),
+        };
+        Some(
+            QA_FOCUS_PROMPT
+                .replace("{{quote}}", &c.quote)
+                .replace("{{block}}", &c.block_text)
+                .replace("{{where}}", &where_)
+                .replace("{{window}}", &window),
+        )
+    });
+    let tpl =
+        focus.unwrap_or_else(|| QA_PROMPT.replace("{{transcript}}", &asr::to_timed_text(asr_json)));
+    tpl.replace("{{podcast}}", &meta.podcast)
+        .replace("{{title}}", &meta.title)
+}
+
 /// 问答记录 + 当前内容版本(前端据此画"内容已更新"分隔线并截断上下文)+ 输入量粗估
 #[tauri::command]
 pub fn get_qa(state: State<AppState>, id: String) -> serde_json::Value {
@@ -1289,6 +1380,7 @@ pub async fn ask_episode(
     id: String,
     question: String,
     history: Vec<QaHistoryItem>,
+    cite: Option<QaCite>,
     channel: tauri::ipc::Channel<QaEvent>,
 ) -> Result<(), String> {
     let question = question.trim().to_string();
@@ -1297,7 +1389,7 @@ pub async fn ask_episode(
     }
 
     // 锁内快照,不跨 await 持锁
-    let (client, cfg, meta, timed, sent_secs, revision) = {
+    let (client, cfg, system, sent_secs, revision) = {
         let lib = state.lib.lock().unwrap();
         let keys = state.keys.lock().unwrap();
         let settings = load_settings(&lib);
@@ -1310,7 +1402,12 @@ pub async fn ask_episode(
         let asr_raw =
             fs::read_to_string(lib.asr_path(&id)).map_err(|_| "这一集还没有转写稿".to_string())?;
         let v: serde_json::Value = serde_json::from_str(&asr_raw).map_err(|e| e.to_string())?;
-        let timed = asr::to_timed_text(&v);
+        let meta: resolve::EpisodeMeta =
+            fs::read_to_string(lib.root.join("meta").join(format!("{id}.json")))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .ok_or("找不到单集元信息")?;
+        let system = build_qa_system(&v, &meta, cite.as_ref());
         let sent_secs: Vec<f64> = v
             .pointer("/transcripts/0/sentences")
             .and_then(|s| s.as_array())
@@ -1321,11 +1418,6 @@ pub async fn ask_episode(
                     .collect()
             })
             .unwrap_or_default();
-        let meta: resolve::EpisodeMeta =
-            fs::read_to_string(lib.root.join("meta").join(format!("{id}.json")))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .ok_or("找不到单集元信息")?;
         let revision = current_revision(&lib, &id, &settings);
         let cfg = llm::LlmConfig {
             base_url: settings.llm_base_url.clone(),
@@ -1333,13 +1425,9 @@ pub async fn ask_episode(
             model: settings.llm_model.clone(),
             protocol: llm::Protocol::from_id(&settings.llm_api),
         };
-        (state.client.clone(), cfg, meta, timed, sent_secs, revision)
+        (state.client.clone(), cfg, system, sent_secs, revision)
     };
 
-    let system = QA_PROMPT
-        .replace("{{podcast}}", &meta.podcast)
-        .replace("{{title}}", &meta.title)
-        .replace("{{transcript}}", &timed);
     let mut messages: Vec<llm::ChatMessage> = Vec::new();
     for h in &history {
         messages.push(llm::ChatMessage {
@@ -1422,6 +1510,7 @@ pub async fn ask_episode(
         a: answer.clone(),
         refs: snap_refs(&answer, &sent_secs),
         usage,
+        cite,
         revision,
         created_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

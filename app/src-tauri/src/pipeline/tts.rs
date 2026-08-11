@@ -2,6 +2,11 @@
 // 单次请求上限 512 token,长段按句切;非流式返回音频 URL。
 // 一段一个 WAV 文件渐进落盘:首段合成完即可开播,前端按段号跟随高亮
 use anyhow::{bail, Context, Result};
+use std::time::Duration;
+
+/// 单次合成/下载的上限。共享的 reqwest::Client 没有全局超时(LLM 流式与音频下载要长活),
+/// 所以在这里逐请求设:请求一旦卡住,合成必须以可见的错误收场,不许让前端永远停在"合成中"。
+const SYNTH_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const TTS_URL: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
@@ -91,6 +96,7 @@ pub async fn synth(
     let res = client
         .post(TTS_URL)
         .bearer_auth(api_key)
+        .timeout(SYNTH_TIMEOUT)
         .json(&body)
         .send()
         .await
@@ -106,6 +112,7 @@ pub async fn synth(
     if let Some(url) = v.pointer("/output/audio/url").and_then(|x| x.as_str()) {
         let audio = client
             .get(url)
+            .timeout(SYNTH_TIMEOUT)
             .send()
             .await
             .context("TTS 音频下载失败")?

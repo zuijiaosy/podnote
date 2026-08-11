@@ -190,12 +190,15 @@ function LiveApp() {
     return info;
   }, []);
 
-  /** 播第 seq 段;该段还没落盘则挂起等 segment 事件 */
+  /** 播第 seq 段;该段还没落盘则挂起等 segment 事件。
+      url 只是调用方给的提示值,可能来自过期的 render 闭包快照——挂起前一律以 ref 里的最新登记为准,
+      否则会去等一个已经发过的 segment 事件,永久停在"合成中"(反复暂停恰好制造这个时间窗) */
   const playSeg = useCallback((id, seq, url) => {
     const a = ttsAudioRef.current;
     if (!a) return;
     setTtsEpId(id);
     setTtsIdx(seq);
+    url = url ?? ttsInfoRef.current[id]?.segments?.[seq]?.url ?? null;
     if (!url) {
       ttsWantRef.current = { id, seq };
       setTtsWaiting(true);
@@ -213,6 +216,25 @@ function LiveApp() {
   }, []);
   const playSegRef = useRef(playSeg);
   useEffect(() => { playSegRef.current = playSeg; });
+
+  // 挂起中的段一旦有了 url 就立刻续播。segment 事件是一次性的,错过就没了;
+  // 这条以状态为准而不是以事件为准,兜住所有"事件在挂起之前已经发过"的时序
+  useEffect(() => {
+    const want = ttsWantRef.current;
+    if (!want) return;
+    const info = ttsInfo[want.id];
+    const url = info?.segments?.[want.seq]?.url;
+    if (url) {
+      playSegRef.current(want.id, want.seq, url);
+      return;
+    }
+    // 合成都收工了这一段还是没有:亮错,不许无声挂着
+    if (info?.complete) {
+      ttsWantRef.current = null;
+      setTtsWaiting(false);
+      setTtsGen((m) => ({ ...m, [want.id]: { error: "这一段没能合成出来" } }));
+    }
+  }, [ttsInfo]);
 
   // 合成事件:segment 落盘即登记,正好是等着的那段就立刻续播
   useEffect(() => {
@@ -379,7 +401,8 @@ function LiveApp() {
     }
     a.play()
       .then(() => { a.playbackRate = speedRef.current; })
-      .catch((e) => console.error("播放失败", e));
+      // AbortError = 播起来之前被 pause 打断(与朗读互斥、切集),是正常竞态,不是故障
+      .catch((e) => { if (e?.name !== "AbortError") console.error("播放失败", e); });
   };
 
   // 回车/空格 = 播放/暂停,E = 归档(窗口激活、不在输入框/按钮/弹窗/设置页时)
@@ -648,7 +671,7 @@ function LiveApp() {
               corrections={correctionsMap[ep?.id] ?? []}
               qaApi={ep ? {
                 get: () => api.getQa(ep.id),
-                ask: (q, history, onEvent) => api.askEpisode(ep.id, q, history, onEvent),
+                ask: (q, history, cite, onEvent) => api.askEpisode(ep.id, q, history, cite, onEvent),
                 cancel: () => api.cancelAsk(ep.id),
               } : undefined}
               onResearchTerm={(term, context) => api.researchTerm(ep.id, term, context)}
@@ -735,6 +758,16 @@ function LiveApp() {
         style={{ display: "none" }}
         onPlay={(e) => { setPlaying(true); e.currentTarget.playbackRate = speedRef.current; }}
         onLoadedMetadata={(e) => { e.currentTarget.playbackRate = speedRef.current; }}
+        onError={(e) => {
+          // 音频加载/解码失败:清掉坏 src 让下次点击重新下载,不静默停在"播放"态
+          const a = e.currentTarget;
+          if (!a.dataset.epid) return;
+          a.removeAttribute("src");
+          delete a.dataset.epid;
+          setPlaying(false);
+          setDlPct(null);
+          console.error("音频加载失败", a.error);
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
         onTimeUpdate={(e) => {

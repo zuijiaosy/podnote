@@ -48,6 +48,29 @@ function Marked({ text, corrections }) {
   );
 }
 
+/** 块 id(DOM 上的 data-block)→ {text, who, ts};块级核查与划词追问共用同一份提取 */
+function blockData(note, id) {
+  if (!note || !id) return null;
+  if (id === "tldr") return { text: note.tldr ?? "", who: "", ts: "" };
+  const m = id.match(/^(point|quote|res)-(\d+)$/);
+  if (!m) return null;
+  const i = Number(m[2]);
+  // sec 只给引用卡片的时间戳回跳用;块级核查的 BlockInput 不认这个字段,多带无害
+  if (m[1] === "point") {
+    const p = note.points[i];
+    return p && { text: `${p.h}。${p.body}`, who: p.who ?? "", ts: p.ts ?? "", sec: p.t };
+  }
+  if (m[1] === "quote") {
+    const q = note.quotes[i];
+    return q && { text: q.text, who: q.who ?? "", ts: q.ts ?? "", sec: q.t };
+  }
+  const r = note.resources[i];
+  return r && { text: [r.name, r.note].filter(Boolean).join(":"), who: "", ts: "" };
+}
+
+/** 菜单项里的选中文本:超长截断,菜单不许被一整段撑爆 */
+const brief = (t, n = 16) => (t.length > n ? `${t.slice(0, n)}…` : t);
+
 /** 右键菜单:划词模式(核实选中词/追问/继续多选) | 块模式(核查选中分块/取消多选) */
 function ContextMenu({ menu, onVerify, onAsk, onVerifyBlocks, onClearPicks, onClose }) {
   const item = (label, { disabled, onClick } = {}) => (
@@ -86,15 +109,12 @@ function ContextMenu({ menu, onVerify, onAsk, onVerifyBlocks, onClearPicks, onCl
       ) : (
         <>
           {item(
-            menu.term
-              ? `核实「${menu.term.length > 16 ? `${menu.term.slice(0, 16)}…` : menu.term}」`
-              : menu.tooLong ? "选中内容太长" : "先选中要核实的词",
-            { disabled: !menu.term, onClick: onVerify }
+            menu.tooLong ? "选中内容太长,核实不了"
+              : menu.term ? `核实「${brief(menu.term)}」`
+              : "先选中要核实的词",
+            { disabled: !menu.term || menu.tooLong, onClick: onVerify }
           )}
-          {onAsk && menu.term && item(
-            `追问「${menu.term.length > 16 ? `${menu.term.slice(0, 16)}…` : menu.term}」`,
-            { onClick: onAsk }
-          )}
+          {onAsk && menu.term && item(`追问「${brief(menu.term)}」`, { onClick: onAsk })}
           {item("继续多选", { onClick: onClose })}
         </>
       )}
@@ -482,13 +502,11 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
         return;
       }
     }
-    let tooLong = false;
-    if (text.length > 60) {
-      text = "";
-      tooLong = true;
-    }
-    // 语境:选区所在文本节点前后各 ~80 字,供查证 LLM 定位
+    // 60 字上限只约束「核实」(它要拿选中词做全文替换);「追问」引用一整段是正常用法,不设限
+    const tooLong = text.length > 60;
+    // 语境:选区所在文本节点前后各 ~80 字,供查证 LLM 定位;blockId 供追问取所在分块
     let context = "";
+    let blockId = null;
     if (text && s.rangeCount > 0) {
       const range = s.getRangeAt(0);
       if (!cont.contains(range.commonAncestorContainer)) return;
@@ -497,6 +515,9 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
       context = idx >= 0
         ? para.slice(Math.max(0, idx - 80), idx + text.length + 80)
         : para.slice(0, 160);
+      const anchor = range.commonAncestorContainer;
+      const el = anchor.nodeType === 1 ? anchor : anchor.parentElement;
+      blockId = el?.closest?.("[data-block]")?.getAttribute("data-block") ?? null;
     }
     const cr = cont.getBoundingClientRect();
     const top = e.clientY - cr.top + cont.scrollTop + 4;
@@ -505,7 +526,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
     setSel(null);
     setVerdict(null);
     setErr("");
-    setMenu({ term: text, context, tooLong, top, left });
+    setMenu({ term: text, context, blockId, tooLong, top, left });
   };
 
   const research = async (target) => {
@@ -525,7 +546,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
   };
   /** 菜单选「核实」:菜单原位换成查证浮层,立即发起查证 */
   const verifyFromMenu = () => {
-    if (!menu?.term) return;
+    if (!menu?.term || menu.tooLong) return;
     const target = { term: menu.term, context: menu.context, top: menu.top, left: menu.left };
     setMenu(null);
     setSel(target);
@@ -533,22 +554,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
   };
   /** 菜单选「核查分块」:按阅读顺序收块文本(取当前值,已应用的纠正自然带上)→ 开抽屉 */
   const verifyBlocksFromMenu = () => {
-    const data = (id) => {
-      if (id === "tldr") return { text: note.tldr ?? "", who: "", ts: "" };
-      const m = id.match(/^(point|quote|res)-(\d+)$/);
-      if (!m) return null;
-      const i = Number(m[2]);
-      if (m[1] === "point") {
-        const p = note.points[i];
-        return p && { text: `${p.h}。${p.body}`, who: p.who ?? "", ts: p.ts ?? "" };
-      }
-      if (m[1] === "quote") {
-        const q = note.quotes[i];
-        return q && { text: q.text, who: q.who ?? "", ts: q.ts ?? "" };
-      }
-      const r = note.resources[i];
-      return r && { text: [r.name, r.note].filter(Boolean).join(":"), who: "", ts: "" };
-    };
+    const data = (id) => blockData(note, id);
     const order = [
       "tldr",
       ...note.points.map((_, i) => `point-${i}`),
@@ -560,6 +566,21 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
     setMenu(null);
     setPicked(new Set());
     onStartResearch?.(blocks);
+  };
+  /** 菜单选「追问」:选中原文 + 所在分块(带时间戳/说话人)一起交给问答抽屉,
+      分块找不到时退化成只带引文——后端会因为没有时间戳而退回全文,不会答错位置 */
+  const askFromMenu = () => {
+    if (!menu?.term) return;
+    const blk = blockData(note, menu.blockId);
+    const cite = {
+      quote: menu.term,
+      blockText: blk?.text || menu.context || menu.term,
+      ts: blk?.ts || "",
+      who: blk?.who || "",
+      sec: blk?.sec ?? null,
+    };
+    setMenu(null);
+    onAskQuestion?.({ cite });
   };
   const clearPicks = () => { setPicked(new Set()); setMenu(null); };
   /** 多选模式下块前浮出的多选框(负偏移进左侧留白,不挤压原文) */
@@ -596,7 +617,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
       {menu && (
         <ContextMenu
           menu={menu} onVerify={verifyFromMenu} onClose={() => setMenu(null)}
-          onAsk={onAskQuestion ? () => { const t = menu.term; setMenu(null); onAskQuestion(t); } : undefined}
+          onAsk={onAskQuestion ? () => { askFromMenu(); } : undefined}
           onVerifyBlocks={verifyBlocksFromMenu} onClearPicks={clearPicks}
         />
       )}
@@ -770,9 +791,9 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
             role={onAskQuestion ? "button" : undefined}
             tabIndex={onAskQuestion ? 0 : undefined}
             title={onAskQuestion ? "在问答里追问这个问题" : undefined}
-            onClick={onAskQuestion ? () => onAskQuestion(q) : undefined}
+            onClick={onAskQuestion ? () => onAskQuestion({ prefill: q }) : undefined}
             onKeyDown={onAskQuestion ? (e) => {
-              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onAskQuestion(q); }
+              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onAskQuestion({ prefill: q }); }
             } : undefined}
             onMouseEnter={(e) => {
               if (!onAskQuestion) return;
@@ -959,7 +980,9 @@ export function NoteView({ ep, playFrac, playing, speed, bars, downloadPct, tran
   const researchReq = useRef(null); // 当前 reqId;过期事件丢弃
   // ===== 问答抽屉:与核查抽屉互斥(并排放不下,语境也不同) =====
   const [qaOpen, setQaOpen] = useState(false);
-  const [qaPrefill, setQaPrefill] = useState("");
+  // 两条入口分开:深挖问题是现成的问题,填进输入框;划词追问是引用,挂在输入框上方
+  const [qaPrefill, setQaPrefill] = useState(null);
+  const [qaCite, setQaCite] = useState(null);
   const cancelResearch = () => {
     if (researchReq.current) {
       onCancelResearch?.(researchReq.current);
@@ -979,15 +1002,19 @@ export function NoteView({ ep, playFrac, playing, speed, bars, downloadPct, tran
     })?.catch?.(() => {});
   };
   const closeResearch = () => { cancelResearch(); setSession(null); };
-  /** 打开问答(可带预填问题):关掉核查抽屉腾位 */
-  const openQa = (prefill = "") => {
+  /** 打开问答:关掉核查抽屉腾位。
+      包一层对象是为了每次调用都拿到新身份——同一个问题连点两次也要能重新填进去 */
+  const openQa = ({ prefill, cite } = {}) => {
     cancelResearch();
     setSession(null);
-    setQaPrefill(prefill);
+    setQaPrefill(prefill ? { text: prefill } : null);
+    setQaCite(cite ? { ...cite } : null);
     setQaOpen(true);
   };
   // 切剧集:中止并收抽屉(cleanup 在 id 变化与卸载时跑)
-  useEffect(() => () => { cancelResearch(); setSession(null); setQaOpen(false); setQaPrefill(""); }, [ep?.id]);
+  useEffect(() => () => {
+    cancelResearch(); setSession(null); setQaOpen(false); setQaPrefill(null); setQaCite(null);
+  }, [ep?.id]);
 
   if (!ep) return null;
   // 抽屉永远并排(左中右三栏),不做覆盖式浮层:正文可以被压窄,但不许被盖住
@@ -1034,6 +1061,7 @@ export function NoteView({ ep, playFrac, playing, speed, bars, downloadPct, tran
           ep={ep}
           api={qaApi}
           prefill={qaPrefill}
+          cite={qaCite}
           onSeekSec={(sec) => onSeekFrac(sec / ep.durationSec)}
           onClose={() => setQaOpen(false)}
         />

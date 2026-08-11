@@ -101,6 +101,24 @@ function UsageMeter({ usage }) {
   );
 }
 
+/** 历史轮次里的引用回执:这一轮是对着哪段问的,一眼可溯 */
+function CiteLine({ cite }) {
+  return (
+    <div style={{
+      display: "flex", gap: 8, alignItems: "baseline",
+      borderLeft: "2px solid var(--border-unit)", paddingLeft: 8,
+    }}>
+      {cite.ts && (
+        <span style={{ ...mono, color: "var(--faint)", flex: "none" }}>{cite.ts}</span>
+      )}
+      <span style={{
+        ...sans, color: "var(--dim)", fontSize: "var(--text-xs)", minWidth: 0,
+        display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden",
+      }}>{cite.quote}</span>
+    </div>
+  );
+}
+
 function Round({ round, stale, onSeekSec }) {
   return (
     <div className="pn-card" style={{
@@ -112,21 +130,75 @@ function Round({ round, stale, onSeekSec }) {
         <span style={{ ...sans, fontWeight: "var(--weight-medium)", flex: 1 }}>{round.q}</span>
         {stale && <StatusLabel tone="dim" style={{ fontWeight: "var(--weight-regular)", flex: "none" }}>基于旧版内容</StatusLabel>}
       </div>
+      {round.cite && <CiteLine cite={round.cite} />}
       <Answer text={round.a} refs={round.refs} onSeekSec={onSeekSec} />
       <UsageMeter usage={round.usage} />
     </div>
   );
 }
 
+/** 待发送的引用卡片:挂在输入框上方,输入框留给用户自己的问题。× 撤掉引用即回到整篇提问 */
+function CiteCard({ cite, onSeekSec, onClear }) {
+  return (
+    <div style={{
+      display: "flex", flexDirection: "column", gap: 4,
+      background: "var(--surface-2)",
+      border: "1px solid var(--border-unit)",
+      borderRadius: "var(--radius-item)",
+      boxShadow: "var(--shadow-key)",
+      padding: "7px 10px 8px", boxSizing: "border-box",
+      animation: "pn-pop var(--dur) var(--ease) both",
+    }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        <StatusLabel tone="dim" style={{ flex: "none" }}>引用</StatusLabel>
+        {cite.ts && cite.sec != null
+          ? <Timestamp time={cite.ts} onSeek={() => onSeekSec(cite.sec)} />
+          : cite.ts
+            ? <span style={{ ...mono, color: "var(--faint)", flex: "none" }}>{cite.ts}</span>
+            : null}
+        {cite.who && (
+          <span style={{
+            ...sans, fontSize: "var(--text-xs)", color: "var(--dim)", flex: "none",
+            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 96,
+          }}>{cite.who}</span>
+        )}
+        <span style={{ flex: 1 }} />
+        <button
+          onClick={onClear}
+          aria-label="撤掉引用"
+          title="撤掉引用,回到对整期节目提问"
+          style={{
+            flex: "none", background: "none", border: "none", cursor: "pointer",
+            fontFamily: "var(--font-data)", fontSize: "var(--text-xs)",
+            color: "var(--faint)", padding: "0 2px", lineHeight: 1,
+            transition: "color var(--dur) var(--ease)",
+          }}
+          onMouseEnter={(e) => { e.currentTarget.style.color = "var(--accent)"; }}
+          onMouseLeave={(e) => { e.currentTarget.style.color = "var(--faint)"; }}
+        >✕</button>
+      </div>
+      <span style={{
+        ...sans, color: "var(--txt)", fontSize: "var(--text-xs)", lineHeight: 1.6,
+        display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden",
+      }}>{cite.quote}</span>
+      <span style={{
+        fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--faint)",
+      }}>本轮只发这一段和该处附近的转写</span>
+    </div>
+  );
+}
+
 /**
- * api: {get: () => Promise<{rounds, current, estInputTokens}>, ask(q, history, onEvent), cancel()}
- * prefill:划词「追问」/深挖问题点击预填;每次变化覆盖输入框
+ * api: {get: () => Promise<{rounds, current, estInputTokens}>, ask(q, history, cite, onEvent), cancel()}
+ * prefill: {text} — 深挖问题点击,填进输入框(那本来就是一个现成的问题)
+ * cite: {quote, blockText, ts, who, sec} — 划词追问,挂成输入框上方的引用卡片,输入框留给用户自己的问题
  */
-export function QaDrawer({ ep, api, prefill, onSeekSec, onClose, style }) {
+export function QaDrawer({ ep, api, prefill, cite, onSeekSec, onClose, style }) {
   const [rounds, setRounds] = useState(null); // null = 加载中
   const [current, setCurrent] = useState(null);
   const [est, setEst] = useState(0);
   const [input, setInput] = useState("");
+  const [pendingCite, setPendingCite] = useState(null); // 待发送的引用;发出去即清
   const [streaming, setStreaming] = useState(null); // {q, text}
   const [err, setErr] = useState("");
   const scrollRef = useRef(null);
@@ -147,7 +219,9 @@ export function QaDrawer({ ep, api, prefill, onSeekSec, onClose, style }) {
     return () => { alive = false; };
   }, [ep.id, loadGen]);
   const retryLoad = () => { setRounds(null); setLoadGen((g) => g + 1); };
-  useEffect(() => { if (prefill) setInput(prefill); }, [prefill]);
+  useEffect(() => { if (prefill) setInput(prefill.text); }, [prefill]);
+  // 跟随父层:换引用即换,清空即清(点深挖问题、切集都会把 cite 置空,旧引用不许跟着走)
+  useEffect(() => { setPendingCite(cite ?? null); }, [cite]);
   // 新内容进来贴底
   useEffect(() => {
     const el = scrollRef.current;
@@ -162,9 +236,14 @@ export function QaDrawer({ ep, api, prefill, onSeekSec, onClose, style }) {
     setInput("");
     // 上下文只带当前 revision 的轮次:旧回答不许污染新语境
     const history = rounds.filter((r) => sameRev(r, current)).map((r) => ({ q: r.q, a: r.a }));
+    // sec 只是卡片回跳用的本地字段,不进请求
+    const sent = pendingCite
+      ? { quote: pendingCite.quote, blockText: pendingCite.blockText, ts: pendingCite.ts || null, who: pendingCite.who || null }
+      : null;
+    setPendingCite(null); // 引用是一次性的,随这一轮固化进日志
     setStreaming({ q: question, text: "" });
     try {
-      await api.ask(question, history, (e) => {
+      await api.ask(question, history, sent, (e) => {
         if (e.type === "delta") {
           setStreaming((s) => (s ? { ...s, text: s.text + e.text } : s));
         } else if (e.type === "done") {
@@ -215,7 +294,10 @@ export function QaDrawer({ ep, api, prefill, onSeekSec, onClose, style }) {
         padding: "14px 20px", borderBottom: "1px solid var(--line-faint)",
       }}>
         <IndicatorLight status={streaming ? "processing" : "ready"} label="问答" />
-        <span style={{ ...mono, color: "var(--scale)", opacity: 0.8, marginLeft: 4 }}>约 {fmtNum(est)} tok/轮</span>
+        {/* 估算是整篇转写稿的量;挂着引用时这一轮发的远少于此,不许还拿全文数字吓人 */}
+        <span style={{ ...mono, color: "var(--scale)", opacity: 0.8, marginLeft: 4 }}>
+          {pendingCite ? "本轮只发引用段" : `约 ${fmtNum(est)} tok/轮`}
+        </span>
         <span style={{ flex: 1 }} />
         {streaming && <Button variant="ghost" size="sm" onClick={abort}>中止</Button>}
         <Button variant="ghost" size="sm" onClick={onClose}>关闭</Button>
@@ -305,12 +387,17 @@ export function QaDrawer({ ep, api, prefill, onSeekSec, onClose, style }) {
             ))}
           </div>
         )}
+        {pendingCite && (
+          <CiteCard cite={pendingCite} onSeekSec={onSeekSec} onClear={() => setPendingCite(null)} />
+        )}
         <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
           <textarea
             rows={1}
             value={input}
-            placeholder="问点节目里聊过的…(Shift+回车换行)"
-            title="每次提问都会把整期转写稿发给你的 LLM;历史只带「内容已更新」线以下的轮次"
+            placeholder={pendingCite ? "对着上面这段问点什么…(Shift+回车换行)" : "问点节目里聊过的…(Shift+回车换行)"}
+            title={pendingCite
+              ? "本轮只把引用的这一段和该处附近的转写发给你的 LLM;历史只带「内容已更新」线以下的轮次"
+              : "每次提问都会把整期转写稿发给你的 LLM;历史只带「内容已更新」线以下的轮次"}
             onChange={(e) => {
               setInput(e.target.value);
               // 自动增高:重置后取内容高度,封顶约 5 行
@@ -341,7 +428,9 @@ export function QaDrawer({ ep, api, prefill, onSeekSec, onClose, style }) {
           />
           <Button
             variant="secondary" size="sm" onClick={() => ask(input)} disabled={!!streaming}
-            title="每次提问都会把整期转写稿发给你的 LLM,费用见头部估算"
+            title={pendingCite
+              ? "本轮只发引用的这一段和该处附近的转写"
+              : "每次提问都会把整期转写稿发给你的 LLM,费用见头部估算"}
             style={{ flex: "none" }}
           >
             {streaming ? "回答中…" : "提问"}

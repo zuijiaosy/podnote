@@ -25,6 +25,7 @@ pub fn run() {
                 checking_subs: AtomicBool::new(false),
                 research_cancel: Mutex::new(std::collections::HashMap::new()),
                 asking: Mutex::new(std::collections::HashMap::new()),
+                synthesizing: Mutex::new(std::collections::HashSet::new()),
             });
             commands::start_sub_poller(app.handle().clone());
             Ok(())

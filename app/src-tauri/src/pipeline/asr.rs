@@ -101,6 +101,12 @@ pub async fn transcribe(
 /// 转写结果 → 带时间戳和说话人标签的文本行(与 prompts/note.md 约定一致)
 /// speaker_id 0/1/2 → S1/S2/S3
 pub fn to_timed_text(result: &Value) -> String {
+    to_timed_text_window(result, None, None)
+}
+
+/// 同上,但只取 [from_sec, to_sec] 区间内的句子(端点包含);None = 该侧不设限。
+/// 划词追问只发选中处附近的转写,不发全文。
+pub fn to_timed_text_window(result: &Value, from_sec: Option<f64>, to_sec: Option<f64>) -> String {
     let sents = result
         .pointer("/transcripts/0/sentences")
         .and_then(|v| v.as_array())
@@ -109,6 +115,10 @@ pub fn to_timed_text(result: &Value) -> String {
     let mut lines = Vec::with_capacity(sents.len());
     for s in &sents {
         let begin_ms = s.get("begin_time").and_then(|v| v.as_u64()).unwrap_or(0);
+        let begin_sec = begin_ms as f64 / 1000.0;
+        if from_sec.is_some_and(|f| begin_sec < f) || to_sec.is_some_and(|t| begin_sec > t) {
+            continue;
+        }
         let t = begin_ms / 1000;
         let (h, m, sec) = (t / 3600, (t % 3600) / 60, t % 60);
         let ts = if h > 0 {
@@ -141,5 +151,41 @@ mod tests {
         });
         let text = to_timed_text(&result);
         assert_eq!(text, "[00:04] S1: 大家好。\n[1:02:03] S3: 结尾");
+    }
+
+    fn three_sentences() -> Value {
+        serde_json::json!({
+            "transcripts": [{ "sentences": [
+                { "begin_time": 10_000, "text": "甲", "speaker_id": 0 },
+                { "begin_time": 60_000, "text": "乙", "speaker_id": 0 },
+                { "begin_time": 120_000, "text": "丙", "speaker_id": 1 },
+            ]}]
+        })
+    }
+
+    #[test]
+    fn window_keeps_only_sentences_inside_and_includes_bounds() {
+        let r = three_sentences();
+        assert_eq!(
+            to_timed_text_window(&r, Some(60.0), Some(120.0)),
+            "[01:00] S1: 乙\n[02:00] S2: 丙"
+        );
+        // 单侧不设限
+        assert_eq!(
+            to_timed_text_window(&r, Some(60.0), None),
+            "[01:00] S1: 乙\n[02:00] S2: 丙"
+        );
+        assert_eq!(to_timed_text_window(&r, None, Some(10.0)), "[00:10] S1: 甲");
+    }
+
+    #[test]
+    fn window_out_of_range_is_empty_not_panic() {
+        let r = three_sentences();
+        assert_eq!(to_timed_text_window(&r, Some(9000.0), Some(9100.0)), "");
+        // 负数下界(选中处在开头,减 60 秒越界)照样安全
+        assert_eq!(
+            to_timed_text_window(&r, Some(-50.0), Some(10.0)),
+            "[00:10] S1: 甲"
+        );
     }
 }
