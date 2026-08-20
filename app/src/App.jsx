@@ -713,6 +713,8 @@ function LiveApp() {
               }
               onToggleTts={toggleTts}
               onCycleTtsRate={cycleTtsRate}
+              onExportNote={() => api.exportEpisode(ep.id)}
+              onExportTranscript={() => api.exportTranscript(ep.id)}
               onRetry={() => ep && api.retry(ep.id)}
               onGoSettings={() => setView("settings")}
             />

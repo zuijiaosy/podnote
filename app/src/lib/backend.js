@@ -77,9 +77,11 @@ const realApi = {
   cancelAsk: (id) => invoke("cancel_ask", { id }),
   /** 问答记录 {rounds, current, estInputTokens} */
   getQa: (id) => invoke("get_qa", { id }),
-  /** 显式导出(磁带架右键):结果经系统通知回执 */
+  /** 显式导出(磁带架右键/阅读井抬头):结果经系统通知回执 */
   exportEpisode: (id) => invoke("export_episode", { id }),
   exportShow: (show) => invoke("export_show", { show }),
+  /** 字幕导出:与笔记同目录同名的 .srt */
+  exportTranscript: (id) => invoke("export_transcript", { id }),
   getSettings: () => invoke("get_settings"),
   setSettings: (settings) => invoke("set_settings", { settings }),
   setKeys: (asrKey, llmKey, tavilyKey) =>

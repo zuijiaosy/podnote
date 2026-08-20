@@ -58,6 +58,7 @@ pub fn run() {
             commands::test_tavily,
             commands::export_episode,
             commands::export_show,
+            commands::export_transcript,
             commands::ask_episode,
             commands::cancel_ask,
             commands::get_qa,

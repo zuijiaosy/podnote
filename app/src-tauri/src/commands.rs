@@ -311,6 +311,7 @@ pub fn get_note_markdown(state: State<AppState>, id: String) -> Option<String> {
 pub fn delete_episode(state: State<AppState>, id: String) -> Result<(), String> {
     let lib = state.lib.lock().unwrap();
     export::forget(&lib, &id); // 外部导出文件是用户的,留下;只销记账
+    export::forget(&lib, &format!("{id}#srt")); // 字幕导出的记账同销
     lib.remove(&id).map_err(|e| e.to_string())
 }
 
@@ -1050,6 +1051,31 @@ pub fn apply_correction(
     Ok(count)
 }
 
+/// 读单集元数据:优先 meta/{id}.json,退回笔记文档里的 meta 快照,再退回库记录
+/// (字幕导出可能发生在笔记生成失败之后,doc 允许为 Null)
+fn load_export_meta(lib: &Library, id: &str, doc: &serde_json::Value) -> resolve::EpisodeMeta {
+    fs::read_to_string(lib.root.join("meta").join(format!("{id}.json")))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            let rec = lib.get(id);
+            let of = |p: &str| doc.pointer(p).and_then(|v| v.as_str()).map(String::from);
+            resolve::EpisodeMeta {
+                url: of("/meta/url").unwrap_or_default(),
+                audio_url: String::new(),
+                title: of("/meta/title")
+                    .or_else(|| rec.as_ref().map(|r| r.title.clone()))
+                    .unwrap_or_default(),
+                podcast: of("/meta/podcast")
+                    .or_else(|| rec.as_ref().map(|r| r.show.clone()))
+                    .unwrap_or_default(),
+                shownotes: String::new(),
+                duration: doc.pointer("/meta/durationSec").and_then(|v| v.as_u64()),
+                pub_date: of("/meta/pubDate"),
+            }
+        })
+}
+
 /// 读取单集的 {meta, note} 双产物,拼出导出正文(显式导出共用)
 fn render_export(
     lib: &Library,
@@ -1062,34 +1088,7 @@ fn render_export(
         .ok_or("这一集还没有生成笔记")?;
     let parsed: note::Note = serde_json::from_value(doc.get("note").cloned().unwrap_or_default())
         .map_err(|e| format!("笔记数据损坏: {e}"))?;
-    let meta: resolve::EpisodeMeta =
-        fs::read_to_string(lib.root.join("meta").join(format!("{id}.json")))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| resolve::EpisodeMeta {
-                url: doc
-                    .pointer("/meta/url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                audio_url: String::new(),
-                title: doc
-                    .pointer("/meta/title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                podcast: doc
-                    .pointer("/meta/podcast")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                shownotes: String::new(),
-                duration: doc.pointer("/meta/durationSec").and_then(|v| v.as_u64()),
-                pub_date: doc
-                    .pointer("/meta/pubDate")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            });
+    let meta = load_export_meta(lib, id, &doc);
     let content = export::render(&meta, &parsed, settings.export_wikilinks);
     Ok((meta, content))
 }
@@ -1174,6 +1173,105 @@ pub fn export_show(app: AppHandle, state: State<AppState>, show: String) -> Resu
         .builder()
         .title("Podnote 导出")
         .body(format!("「{show}」{body}"))
+        .show();
+    Ok(body)
+}
+
+/// SRT 渲染:多说话人时行前带说话人名(优先笔记里的人名映射,缺省 S1/S2)
+fn render_srt(
+    sents: &[serde_json::Value],
+    speakers: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let multi = sents
+        .iter()
+        .filter_map(|s| s.get("speaker_id").and_then(|x| x.as_u64()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        > 1;
+    let mut out = String::new();
+    let mut n = 0usize;
+    for s in sents {
+        let text = s.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let begin = s.get("begin_time").and_then(|x| x.as_u64()).unwrap_or(0);
+        let end = s
+            .get("end_time")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(begin)
+            .max(begin);
+        let line = match s.get("speaker_id").and_then(|x| x.as_u64()) {
+            Some(i) if multi => {
+                let key = format!("S{}", i + 1);
+                let name = speakers.get(&key).cloned().unwrap_or(key);
+                format!("{name}: {text}")
+            }
+            _ => text.to_string(),
+        };
+        n += 1;
+        out.push_str(&format!(
+            "{n}\n{} --> {}\n{line}\n\n",
+            export::srt_timestamp(begin),
+            export::srt_timestamp(end),
+        ));
+    }
+    out
+}
+
+/// 显式导出字幕(SRT):与笔记导出同目录同名、扩展名 .srt,共用防覆盖状态机
+#[tauri::command]
+pub fn export_transcript(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+) -> Result<String, String> {
+    let lib = state.lib.lock().unwrap();
+    let settings = load_settings(&lib);
+    let Some(dir) = settings.notes_dir.clone().filter(|d| !d.is_empty()) else {
+        return Err("先在设置里选择「笔记导出目录」".into());
+    };
+    let asr: serde_json::Value = fs::read_to_string(lib.asr_path(&id))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .ok_or("这一集还没有转写稿")?;
+    let sents = asr
+        .pointer("/transcripts/0/sentences")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .ok_or("这一集没有可用字幕")?;
+    // 笔记可能还没生成(或失败):speakers 映射尽力而为,doc 允许为 Null
+    let doc: serde_json::Value = fs::read_to_string(lib.note_json_path(&id))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let speakers: std::collections::BTreeMap<String, String> = doc
+        .pointer("/note/speakers")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let meta = load_export_meta(&lib, &id, &doc);
+    let srt = render_srt(sents, &speakers);
+    let body = match export::export_with_ext(
+        &lib,
+        &dir,
+        &format!("{id}#srt"),
+        &meta,
+        &srt,
+        true,
+        "srt",
+    )? {
+        export::Outcome::Written(p) => format!("已导出字幕: {}", file_name_of(&p)),
+        export::Outcome::Conflict(p) => {
+            format!("文件被你改动过,原文件未动;新版在 {}", file_name_of(&p))
+        }
+        export::Outcome::MissingOriginal(p) => format!("导出文件已不存在({})", file_name_of(&p)),
+    };
+    let _ = app
+        .notification()
+        .builder()
+        .title("Podnote 导出")
+        .body(body.clone())
         .show();
     Ok(body)
 }

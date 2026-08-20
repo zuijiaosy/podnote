@@ -165,16 +165,24 @@ pub fn render(meta: &EpisodeMeta, parsed: &Note, wikilinks: bool) -> String {
     )
 }
 
-/// 冲突副本路径:xxx.md → xxx.podnote-new.md
-fn conflict_path(p: &Path) -> PathBuf {
-    p.with_extension("podnote-new.md")
+/// SRT 时间码:毫秒 → "HH:MM:SS,mmm"
+pub fn srt_timestamp(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = ms % 3_600_000 / 60_000;
+    let s = ms % 60_000 / 1000;
+    format!("{h:02}:{m:02}:{s:02},{:03}", ms % 1000)
+}
+
+/// 冲突副本路径:xxx.md → xxx.podnote-new.md(扩展名跟随产物类型)
+fn conflict_path(p: &Path, ext: &str) -> PathBuf {
+    p.with_extension(format!("podnote-new.{ext}"))
 }
 
 /// 写冲突副本:副本本身也可能被用户编辑过,同样不许覆盖——
 /// 同内容直接复用;异内容换不重复的编号路径(.podnote-new-2.md …)
-fn write_conflict(primary: &Path, content: &str) -> Result<PathBuf, String> {
+fn write_conflict(primary: &Path, content: &str, ext: &str) -> Result<PathBuf, String> {
     let new_hash = fnv1a(content.as_bytes());
-    let mut cand = conflict_path(primary);
+    let mut cand = conflict_path(primary, ext);
     for n in 2..=20usize {
         if !cand.exists() {
             write_atomic(&cand, content)?;
@@ -184,7 +192,7 @@ fn write_conflict(primary: &Path, content: &str) -> Result<PathBuf, String> {
         if fnv1a(disk.as_bytes()) == new_hash {
             return Ok(cand); // 同内容,复用现有副本
         }
-        cand = primary.with_extension(format!("podnote-new-{n}.md"));
+        cand = primary.with_extension(format!("podnote-new-{n}.{ext}"));
     }
     Err("冲突副本过多,请先清理导出目录里的 .podnote-new 文件".into())
 }
@@ -220,11 +228,29 @@ pub fn export_note(
     content: &str,
     recreate_missing: bool,
 ) -> Result<Outcome, String> {
+    export_with_ext(lib, notes_dir, id, meta, content, recreate_missing, "md")
+}
+
+/// 同一套状态机,产物扩展名参数化(字幕导出 .srt 与笔记 .md 共用防覆盖逻辑);
+/// manifest 键由调用方给(字幕用 "{id}#srt" 与笔记记录区分)
+pub fn export_with_ext(
+    lib: &Library,
+    notes_dir: &str,
+    id: &str,
+    meta: &EpisodeMeta,
+    content: &str,
+    recreate_missing: bool,
+    ext: &str,
+) -> Result<Outcome, String> {
     let dir = Path::new(notes_dir).join(sanitize_component(&meta.podcast));
     let date = pub_date_ymd(meta).unwrap_or_else(|| "undated".into());
     let mut manifest = load_manifest(lib);
 
-    let mut desired = dir.join(format!("{} {}.md", date, sanitize_component(&meta.title)));
+    let mut desired = dir.join(format!(
+        "{} {}.{ext}",
+        date,
+        sanitize_component(&meta.title)
+    ));
     // 同名占用(别的单集已认领这个路径;macOS 大小写不敏感,按小写比):文件名追加 id 前缀
     let desired_key = desired.to_string_lossy().to_lowercase();
     if manifest
@@ -233,7 +259,7 @@ pub fn export_note(
     {
         let idp: String = id.chars().take(8).collect();
         desired = dir.join(format!(
-            "{} {} [{}].md",
+            "{} {} [{}].{ext}",
             date,
             sanitize_component(&meta.title),
             idp
@@ -259,7 +285,7 @@ pub fn export_note(
                     );
                     Outcome::Written(desired)
                 } else {
-                    let cp = write_conflict(&desired, content)?;
+                    let cp = write_conflict(&desired, content, ext)?;
                     Outcome::Conflict(cp)
                 }
             }
@@ -294,7 +320,7 @@ pub fn export_note(
                             );
                             Outcome::Written(desired)
                         } else {
-                            let cp = write_conflict(&desired, content)?;
+                            let cp = write_conflict(&desired, content, ext)?;
                             Outcome::Conflict(cp)
                         }
                     }
@@ -306,7 +332,7 @@ pub fn export_note(
                 if fnv1a(disk.as_bytes()) == entry.hash {
                     write_and_record(&mut manifest, id, &current, content, new_hash)?
                 } else {
-                    let cp = write_conflict(&current, content)?;
+                    let cp = write_conflict(&current, content, ext)?;
                     Outcome::Conflict(cp)
                 }
             }
@@ -468,6 +494,46 @@ mod tests {
             panic!()
         };
         assert_eq!(cp2, cp3);
+        let _ = fs::remove_dir_all(&lib.root);
+    }
+
+    #[test]
+    fn srt_timestamp_formats() {
+        assert_eq!(srt_timestamp(0), "00:00:00,000");
+        assert_eq!(srt_timestamp(1234), "00:00:01,234");
+        assert_eq!(srt_timestamp(3_600_000 + 61_005), "01:01:01,005");
+        assert_eq!(srt_timestamp(10 * 3_600_000), "10:00:00,000");
+    }
+
+    #[test]
+    fn srt_export_uses_own_extension_and_conflict_copy() {
+        let lib = test_lib("srt");
+        let vault = lib.root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let dir = vault.to_string_lossy().into_owned();
+        let m = meta("字幕导出");
+        // 同一单集的 md 与 srt 各记各的账,同名不同扩展互不挤占
+        let Outcome::Written(pmd) = export_note(&lib, &dir, "ep1", &m, "md-v1", false).unwrap()
+        else {
+            panic!()
+        };
+        let Outcome::Written(psrt) =
+            export_with_ext(&lib, &dir, "ep1#srt", &m, "srt-v1", true, "srt").unwrap()
+        else {
+            panic!()
+        };
+        assert!(pmd.to_string_lossy().ends_with(".md"));
+        assert!(psrt.to_string_lossy().ends_with(".srt"));
+        assert_eq!(pmd.with_extension("srt"), psrt);
+        // 用户改过 srt → 冲突副本也是 .podnote-new.srt
+        fs::write(&psrt, "用户的字幕修订").unwrap();
+        let Outcome::Conflict(cp) =
+            export_with_ext(&lib, &dir, "ep1#srt", &m, "srt-v2", true, "srt").unwrap()
+        else {
+            panic!("被改动应走冲突")
+        };
+        assert!(cp.to_string_lossy().ends_with(".podnote-new.srt"));
+        assert_eq!(fs::read_to_string(&psrt).unwrap(), "用户的字幕修订");
         let _ = fs::remove_dir_all(&lib.root);
     }
 

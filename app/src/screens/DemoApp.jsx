@@ -78,6 +78,8 @@ export function DemoApp() {
               onTogglePlay={() => setPlaying((p) => !p)}
               onSeekFrac={setPlayFrac}
               onCycleSpeed={() => setSpeed((v) => ({ 1: 1.5, 1.5: 2, 2: 1 }[v]))}
+              onExportNote={() => new Promise((r) => setTimeout(() => r("已导出: demo.md"), 600))}
+              onExportTranscript={() => new Promise((r) => setTimeout(() => r("已导出字幕: demo.srt"), 600))}
               onRetry={() => {}}
               onGoSettings={() => setView("settings")}
             />

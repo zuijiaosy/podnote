@@ -1,8 +1,8 @@
 // 右侧主视图:LCD 机读屏抬头 + 阅读井(笔记/字幕双 tab) + 播放器(磁带机走带台/玻璃悬浮胶囊)
 // 宪法 v4「双皮肤仪器」;who 归属为宪法 v2 修正新增
 // 划词纠正:选中可疑词 → 浮层核实(LLM+搜索) → 确认替换全文;纠正过的词虚线下划线可溯源
-import { useEffect, useRef, useState } from "react";
-import { Button, Checkbox, Segmented } from "../components/core.jsx";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Button, Checkbox, Input, Segmented } from "../components/core.jsx";
 import { StatusLabel, IndicatorLight, Timestamp, Waveform } from "../components/instrument.jsx";
 import { Transcript } from "./Transcript.jsx";
 import { ResearchDrawer } from "./ResearchDrawer.jsx";
@@ -11,10 +11,32 @@ import { fmt } from "../lib/format.js";
 import { openExternal } from "../lib/backend.js";
 import { startSession, reduceEvent } from "../lib/research.js";
 
-/** 纠正过的词加虚线下划线,悬停显示原词与依据;锚定正词(重生成后 LLM 直出正词,标记依然命中) */
-function Marked({ text, corrections }) {
-  if (!corrections?.length || !text) return text;
-  const items = [...corrections]
+/** 搜索命中词反色标记(大小写不敏感);query 传入前已 trim + lowercase */
+function markQuery(text, query) {
+  if (!query) return [text];
+  const low = text.toLowerCase();
+  const out = [];
+  let from = 0;
+  let idx;
+  while ((idx = low.indexOf(query, from)) >= 0) {
+    if (idx > from) out.push(text.slice(from, idx));
+    out.push({ hit: text.slice(idx, idx + query.length) });
+    from = idx + query.length;
+  }
+  if (from < text.length) out.push(text.slice(from));
+  return out;
+}
+
+const hitStyle = {
+  background: "var(--txt)", color: "var(--bg-app)",
+  borderRadius: 2, padding: "0 1px",
+};
+
+/** 纠正过的词加虚线下划线,悬停显示原词与依据;锚定正词(重生成后 LLM 直出正词,标记依然命中)
+    query 非空时再叠一层搜索命中反色标记 */
+function Marked({ text, corrections, query }) {
+  if (!text) return text;
+  const items = [...(corrections ?? [])]
     .filter((c) => c.corrected)
     .sort((a, b) => b.corrected.length - a.corrected.length); // 长词优先,防短词切碎长词
   let parts = [String(text)];
@@ -29,11 +51,16 @@ function Marked({ text, corrections }) {
       return out;
     });
   }
+  if (query) {
+    parts = parts.flatMap((p) => (typeof p === "string" ? markQuery(p, query) : [p]));
+  }
   return (
     <>
       {parts.map((p, i) =>
         typeof p === "string" ? (
           p
+        ) : p.hit != null ? (
+          <span key={i} style={hitStyle}>{p.hit}</span>
         ) : (
           <span
             key={i}
@@ -344,9 +371,55 @@ function Toc({ points, playSec, onSeekSec }) {
 }
 
 /** 阅读井容器:NOTES(笔记,默认) / TRANSCRIPT(逐句字幕) 双 tab */
-function ReaderTabs({ ep, playFrac, onSeekFrac, transcript, onLoadTranscript, ttsSeg, onRegenerateNote, onRegenerateTranscript, corrections, onResearchTerm, onApplyCorrection, onStartResearch, onAskQuestion }) {
+function ReaderTabs({ ep, playFrac, onSeekFrac, transcript, onLoadTranscript, ttsSeg, onRegenerateNote, onRegenerateTranscript, corrections, onResearchTerm, onApplyCorrection, onStartResearch, onAskQuestion, onExportNote, onExportTranscript }) {
   const [tab, setTab] = useState("notes");
   useEffect(() => setTab("notes"), [ep.id]);
+  // ===== 井内搜索:query 传给当前 tab 的内容组件,命中总数由它回报,findCur 驱动跳转 =====
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [findCur, setFindCur] = useState(0);
+  const [findTotal, setFindTotal] = useState(0);
+  const searchRef = useRef(null);
+  const q = query.trim().toLowerCase();
+  useEffect(() => { setFindCur(0); }, [q, tab]);
+  // 命中总数缩小时(字幕晚到/纠正替换后)把当前序号收回范围内,计数不许显示 5/3
+  useEffect(() => { setFindCur((c) => (findTotal ? Math.min(c, findTotal - 1) : 0)); }, [findTotal]);
+  useEffect(() => { setSearchOpen(false); setQuery(""); }, [ep.id]);
+  const closeSearch = () => { setSearchOpen(false); setQuery(""); setFindCur(0); };
+  const findNext = (back) => {
+    if (!findTotal) return;
+    setFindCur((c) => (c + (back ? findTotal - 1 : 1)) % findTotal);
+  };
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && (e.key === "f" || e.key === "F")) {
+        e.preventDefault();
+        setSearchOpen(true);
+        setTimeout(() => searchRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // ===== 导出:随当前 tab 导出笔记(md)/字幕(srt),回执原位短显 =====
+  const [exporting, setExporting] = useState(false);
+  const [expMsg, setExpMsg] = useState(null); // {text, err}
+  const expTimer = useRef(null);
+  useEffect(() => { setExpMsg(null); clearTimeout(expTimer.current); }, [tab, ep.id]);
+  useEffect(() => () => clearTimeout(expTimer.current), []);
+  const doExport = async () => {
+    const fn = tab === "notes" ? onExportNote : onExportTranscript;
+    if (!fn || exporting) return;
+    setExporting(true);
+    let msg;
+    try { msg = { text: (await fn()) || "已导出" }; }
+    catch (e) { msg = { text: String(e), err: true }; }
+    setExporting(false);
+    setExpMsg(msg);
+    clearTimeout(expTimer.current);
+    expTimer.current = setTimeout(() => setExpMsg(null), 4000);
+  };
   // 阅读井宽度:目录栏只在容得下(中央 648 栏 + 右缘 192)时出现,窄窗不挤压正文
   const wellRef = useRef(null);
   const [wide, setWide] = useState(false);
@@ -403,19 +476,69 @@ function ReaderTabs({ ep, playFrac, onSeekFrac, transcript, onLoadTranscript, tt
           style={{ width: 180, flex: "none" }}
         />
         <span style={{ flex: 1 }} />
-        <Button
-          variant="ghost" size="sm"
-          title={tab === "notes" ? "换模型后重跑笔记,不重新转写" : "重新云端转写并重新生成笔记,耗时几分钟"}
-          onClick={regenClick}
-        >
-          {confirm ? "确认重跑?" : tab === "notes" ? "↻ 重新生成" : "↻ 重新转写"}
-        </Button>
+        {searchOpen ? (
+          <>
+            {/* 搜索展开时右侧只留搜索控件,一行永远放得下 */}
+            <Input
+              ref={searchRef}
+              mono={false}
+              placeholder={tab === "notes" ? "搜笔记…" : "搜字幕…"}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") findNext(e.shiftKey);
+                if (e.key === "Escape") { e.stopPropagation(); closeSearch(); }
+              }}
+              style={{ flex: "0 1 220px", minWidth: 90, padding: "4px 10px" }}
+            />
+            <span style={{
+              fontFamily: "var(--font-data)", fontSize: "var(--text-xs)",
+              letterSpacing: "var(--tracking-machine)", fontVariantNumeric: "tabular-nums",
+              color: q && !findTotal ? "var(--accent)" : "var(--dim)", flex: "none",
+            }}>{q ? `${findTotal ? findCur + 1 : 0}/${findTotal}` : ""}</span>
+            <Button variant="ghost" size="sm" title="上一个(Shift+回车)" onClick={() => findNext(true)}>‹</Button>
+            <Button variant="ghost" size="sm" title="下一个(回车)" onClick={() => findNext(false)}>›</Button>
+            <Button variant="ghost" size="sm" title="关闭搜索(Esc)" onClick={closeSearch}>✕</Button>
+          </>
+        ) : (
+          <>
+            {expMsg && (
+              <span style={{
+                fontFamily: "var(--font-sans)", fontSize: "var(--text-sm)",
+                color: expMsg.err ? "var(--accent)" : "var(--dim)",
+                maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+                animation: "pn-enter var(--dur) var(--ease) both",
+              }} title={expMsg.text}>{expMsg.text}</span>
+            )}
+            <Button
+              variant="ghost" size="sm" title="搜索本页(⌘F)"
+              onClick={() => { setSearchOpen(true); setTimeout(() => searchRef.current?.focus(), 0); }}
+            >搜索</Button>
+            {(tab === "notes" ? onExportNote : onExportTranscript) && (
+              <Button
+                variant="ghost" size="sm"
+                title={tab === "notes" ? "导出 Markdown 到笔记目录" : "导出 SRT 字幕到笔记目录"}
+                onClick={doExport}
+              >
+                {exporting ? "导出中…" : tab === "notes" ? "导出 MD" : "导出 SRT"}
+              </Button>
+            )}
+            <Button
+              variant="ghost" size="sm"
+              title={tab === "notes" ? "换模型后重跑笔记,不重新转写" : "重新云端转写并重新生成笔记,耗时几分钟"}
+              onClick={regenClick}
+            >
+              {confirm ? "确认重跑?" : tab === "notes" ? "↻ 重新生成" : "↻ 重新转写"}
+            </Button>
+          </>
+        )}
       </div>
       {tab === "notes" ? (
         <Reader
           key={ep.id} ep={ep} playFrac={playFrac} onSeekFrac={onSeekFrac} ttsSeg={ttsSeg}
           corrections={corrections} onResearchTerm={onResearchTerm} onApplyCorrection={onApplyCorrection}
           onStartResearch={onStartResearch} onAskQuestion={onAskQuestion}
+          query={q} findCur={findCur} onFindTotal={setFindTotal}
         />
       ) : (
         <Transcript
@@ -424,13 +547,14 @@ function ReaderTabs({ ep, playFrac, onSeekFrac, transcript, onLoadTranscript, tt
           speakers={ep.note?.speakers}
           playSec={playFrac * ep.durationSec}
           onSeekSec={(sec) => onSeekFrac(sec / ep.durationSec)}
+          query={q} findCur={findCur} onFindTotal={setFindTotal}
         />
       )}
     </div>
   );
 }
 
-function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm, onApplyCorrection, onStartResearch, onAskQuestion }) {
+function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm, onApplyCorrection, onStartResearch, onAskQuestion, query, findCur, onFindTotal }) {
   const note = ep.note;
   // 会议纪要专有区块(decisions/actions)只在非空时出现;区块序号随之顺延
   const decisions = note.decisions ?? [];
@@ -451,8 +575,37 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
   const hl = (key) => (ttsSeg === key
     ? { background: "var(--fill-active)", outline: "1px solid var(--line-soft)" }
     : {});
-  /** 纠正标记:文本统一经 Marked 渲染 */
-  const M = (text) => <Marked text={text} corrections={corrections} />;
+  /** 纠正标记:文本统一经 Marked 渲染;搜索时叠加命中词反色 */
+  const M = (text) => <Marked text={text} corrections={corrections} query={query} />;
+
+  // ===== 井内搜索:按块收集命中(顺序与渲染顺序一致),findCur 变化滚到命中块并 flash =====
+  const findKeys = useMemo(() => {
+    if (!query) return [];
+    const has = (...ts) => ts.filter(Boolean).join(" ").toLowerCase().includes(query);
+    const keys = [];
+    if (has(note.tldr)) keys.push("tldr");
+    decisions.forEach((d, i) => { if (has(d)) keys.push(`dec-${i}`); });
+    actions.forEach((a, i) => { if (has(a.who, a.what, a.due)) keys.push(`act-${i}`); });
+    note.points.forEach((p, i) => { if (has(p.h, p.body, p.who)) keys.push(`point-${i}`); });
+    note.quotes.forEach((x, i) => { if (has(x.text, x.who)) keys.push(`quote-${i}`); });
+    note.resources.forEach((r, i) => { if (has(r.name, r.note)) keys.push(`res-${i}`); });
+    note.questions.forEach((x, i) => { if (has(x)) keys.push(`q-${i}`); });
+    return keys;
+  }, [note, decisions, actions, query]);
+  useEffect(() => { onFindTotal?.(findKeys.length); }, [findKeys, onFindTotal]);
+  useEffect(() => {
+    if (!query || !findKeys.length) return;
+    const key = findKeys[Math.min(findCur ?? 0, findKeys.length - 1)];
+    const sc = contRef.current;
+    const el = sc?.querySelector(`[data-find="${key}"]`);
+    if (!el || !sc) return;
+    // getBoundingClientRect 相对滚动容器换算:命中块可能嵌在 pn-card 等中间层里,offsetTop 不可靠
+    const top = sc.scrollTop + el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 96;
+    sc.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+    el.style.animation = "none";
+    void el.offsetWidth; // 重排以重启动画
+    el.style.animation = "pn-flash var(--dur-slow) var(--ease) 2 both";
+  }, [query, findKeys, findCur]);
 
   // ===== 划词纠正:选中 → 右键菜单「核实」→ 浮层(都在滚动内容里,随文滚动) =====
   const [menu, setMenu] = useState(null); // 划词 {term, context, tooLong, top, left} | 块 {block:true, count, top, left}
@@ -628,7 +781,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
         />
       )}
       <div style={{ maxWidth: 680, margin: "0 auto", padding: "28px 48px 64px", boxSizing: "border-box" }}>
-        <div data-tts="tldr" data-block="tldr" style={{
+        <div data-tts="tldr" data-block="tldr" data-find="tldr" style={{
           position: "relative",
           borderBottom: "1px solid var(--line-faint)",
           borderRadius: "var(--radius)", padding: "4px 0 24px",
@@ -650,7 +803,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
             <SectionHead idx={secIdx()} title="定下来的事" />
             <div className="pn-card" style={{ marginTop: 12, padding: "6px 20px" }}>
               {decisions.map((d, i) => (
-                <div key={i} style={{
+                <div key={i} data-find={`dec-${i}`} style={{
                   display: "flex", gap: 10, alignItems: "baseline", padding: "10px 0",
                   borderBottom: i === decisions.length - 1 ? "none" : "1px solid var(--line-faint)",
                 }}>
@@ -674,7 +827,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
             <SectionHead idx={secIdx()} title="行动项" />
             <div style={{ marginTop: 8 }}>
               {actions.map((a, i) => (
-                <div key={i} style={{
+                <div key={i} data-find={`act-${i}`} style={{
                   display: "grid", gridTemplateColumns: "minmax(72px, 120px) minmax(0, 1fr) auto",
                   columnGap: 16, alignItems: "baseline", padding: "11px 0",
                   borderBottom: i === actions.length - 1 ? "none" : "1px solid var(--line-faint)",
@@ -702,7 +855,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
 
         <SectionHead idx={secIdx()} title={meeting ? "议题与讨论" : "核心观点"} />
         {note.points.map((p, i) => (
-          <div key={i} data-tts={`point-${i}`} data-block={`point-${i}`} style={{
+          <div key={i} data-tts={`point-${i}`} data-block={`point-${i}`} data-find={`point-${i}`} style={{
             position: "relative",
             display: "flex", flexDirection: "column", gap: 8,
             borderRadius: "var(--radius)",
@@ -730,7 +883,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
 
         {note.quotes.length > 0 && <SectionHead idx={secIdx()} title="值得记住的话" />}
         {note.quotes.map((q, i) => (
-          <div key={i} data-tts={`quote-${i}`} data-block={`quote-${i}`} style={{
+          <div key={i} data-tts={`quote-${i}`} data-block={`quote-${i}`} data-find={`quote-${i}`} style={{
             position: "relative",
             display: "flex", flexDirection: "column", gap: 8,
             borderRadius: "var(--radius)",
@@ -762,7 +915,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
             <div style={{ padding: "12px 0", fontFamily: "var(--font-sans)", fontSize: "var(--text-base)", color: "var(--scale)" }}>无</div>
           )}
           {note.resources.map((r, i) => (
-            <div key={i} data-block={`res-${i}`} style={{
+            <div key={i} data-block={`res-${i}`} data-find={`res-${i}`} style={{
               position: "relative",
               display: "grid", gridTemplateColumns: "minmax(140px, 200px) minmax(0, 1fr)", columnGap: 24,
               alignItems: "baseline",
@@ -788,6 +941,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
         {note.questions.map((q, i) => (
           <div
             key={i}
+            data-find={`q-${i}`}
             role={onAskQuestion ? "button" : undefined}
             tabIndex={onAskQuestion ? 0 : undefined}
             title={onAskQuestion ? "在问答里追问这个问题" : undefined}
@@ -974,7 +1128,7 @@ const Hint = ({ children, ink }) => (
   }}>{children}</div>
 );
 
-export function NoteView({ ep, playFrac, playing, speed, bars, downloadPct, transcript, onLoadTranscript, onTogglePlay, onSeekFrac, onCycleSpeed, onToggleRead, tts, ttsSeg, onToggleTts, onCycleTtsRate, onRegenerateNote, onRegenerateTranscript, corrections, onResearchTerm, onApplyCorrection, onResearchBlocks, onCancelResearch, qaApi, onRetry, onGoSettings }) {
+export function NoteView({ ep, playFrac, playing, speed, bars, downloadPct, transcript, onLoadTranscript, onTogglePlay, onSeekFrac, onCycleSpeed, onToggleRead, tts, ttsSeg, onToggleTts, onCycleTtsRate, onRegenerateNote, onRegenerateTranscript, corrections, onResearchTerm, onApplyCorrection, onResearchBlocks, onCancelResearch, qaApi, onExportNote, onExportTranscript, onRetry, onGoSettings }) {
   // ===== 块级核查会话(放这层:Reader 切 tab 会卸载,抽屉要活过 tab 切换) =====
   const [session, setSession] = useState(null);
   const researchReq = useRef(null); // 当前 reqId;过期事件丢弃
@@ -1039,6 +1193,8 @@ export function NoteView({ ep, playFrac, playing, speed, bars, downloadPct, tran
               onApplyCorrection={onApplyCorrection}
               onStartResearch={startResearch}
               onAskQuestion={qaApi ? openQa : undefined}
+              onExportNote={onExportNote}
+              onExportTranscript={onExportTranscript}
             />
             <Player
               ep={ep} playFrac={playFrac} playing={playing} speed={speed} bars={bars} downloadPct={downloadPct}

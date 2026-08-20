@@ -297,6 +297,11 @@ export const mockApi = {
     const n = records.filter((r) => r.show === show && r.status === "ready").length;
     return `已导出 ${n} 集`;
   },
+  exportTranscript: async (id) => {
+    if (!settings.notesDir) throw "先在设置里选择「笔记导出目录」";
+    const r = records.find((x) => x.id === id);
+    return `已导出字幕: ${r?.title?.slice(0, 12) ?? id}.srt`;
+  },
   getQa: async (id) => ({
     // 拷贝返回:真后端过 IPC 必然是副本,mock 不许把内存数组按引用泄出去
     rounds: [...(qaStore[id] ?? [])],
