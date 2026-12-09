@@ -172,7 +172,10 @@ pub fn note_to_markdown_opts(meta: &EpisodeMeta, note: &Note, wikilinks: bool) -
     for p in &note.points {
         // 分章笔记:进入新章节先出章标题,要点降一级
         while ch < note.chapters.len() && note.chapters[ch].t <= p.t {
-            l.push(format!("### {} ({})", note.chapters[ch].title, note.chapters[ch].ts));
+            l.push(format!(
+                "### {} ({})",
+                note.chapters[ch].title, note.chapters[ch].ts
+            ));
             l.push(String::new());
             ch += 1;
         }
@@ -475,8 +478,13 @@ mod tests {
         assert_eq!(n.chapters[0].title, "第一章");
         assert_eq!(n.chapters[1].t, 600);
         let meta = EpisodeMeta {
-            url: "https://x".into(), audio_url: String::new(), title: "T".into(),
-            podcast: "P".into(), shownotes: String::new(), duration: None, pub_date: None,
+            url: "https://x".into(),
+            audio_url: String::new(),
+            title: "T".into(),
+            podcast: "P".into(),
+            shownotes: String::new(),
+            duration: None,
+            pub_date: None,
         };
         let md = note_to_markdown(&meta, &n);
         let i1 = md.find("### 第一章 (00:00)").unwrap();

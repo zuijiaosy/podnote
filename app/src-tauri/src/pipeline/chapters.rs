@@ -74,7 +74,10 @@ fn leading_ts(line: &str) -> Option<(u64, &str)> {
         return None;
     }
     // 分、秒必须两位且 < 60,排除 "3:1" 这类比分/比例
-    if parts[1..].iter().any(|p| p.len() != 2 || p.parse::<u64>().unwrap_or(99) >= 60) {
+    if parts[1..]
+        .iter()
+        .any(|p| p.len() != 2 || p.parse::<u64>().unwrap_or(99) >= 60)
+    {
         return None;
     }
     let secs = parts
@@ -151,7 +154,11 @@ fn usable_chapters(chs: Vec<ShowChapter>, total: u64) -> Option<Vec<ShowChapter>
 
 /// 句首对齐:>= target 的第一个句子起点;没有就原样
 fn snap(marks: &[Mark], target: u64) -> u64 {
-    marks.iter().map(|m| m.t).find(|&t| t >= target).unwrap_or(target)
+    marks
+        .iter()
+        .map(|m| m.t)
+        .find(|&t| t >= target)
+        .unwrap_or(target)
 }
 
 /// 超长段按等长子窗再切(子窗继承同样的提示)
@@ -210,7 +217,11 @@ fn from_shownotes(chs: &[ShowChapter], marks: &[Mark], total: u64) -> Vec<Segmen
         segs.push(Segment {
             start,
             end,
-            hints: if c.hint.is_empty() { vec![] } else { vec![c.hint.clone()] },
+            hints: if c.hint.is_empty() {
+                vec![]
+            } else {
+                vec![c.hint.clone()]
+            },
         });
     }
     merge_short(segs)
@@ -290,7 +301,8 @@ mod tests {
 
     #[test]
     fn parses_same_line_titles_and_strips_dashes() {
-        let c = parse_shownotes_chapters("00:00\n – Cold Open&nbsp;\n01:05 – Intro\n1:00:36\nAGI 展望");
+        let c =
+            parse_shownotes_chapters("00:00\n – Cold Open&nbsp;\n01:05 – Intro\n1:00:36\nAGI 展望");
         assert_eq!(c.iter().map(|x| x.t).collect::<Vec<_>>(), vec![0, 65, 3636]);
         assert_eq!(c[0].hint, "Cold Open");
         assert_eq!(c[1].hint, "Intro");
@@ -298,7 +310,9 @@ mod tests {
 
     #[test]
     fn hint_stops_at_footer() {
-        let c = parse_shownotes_chapters("3:00:00\n模型竞争不是鱿鱼游戏\n\nLINKS：\n我们的播客在\n小宇宙");
+        let c = parse_shownotes_chapters(
+            "3:00:00\n模型竞争不是鱿鱼游戏\n\nLINKS：\n我们的播客在\n小宇宙",
+        );
         assert_eq!(c[0].hint, "模型竞争不是鱿鱼游戏");
     }
 
@@ -354,6 +368,9 @@ mod tests {
         let sents: Vec<(u64, u64)> = (0..90).map(|i| (i * 30, i % 2)).collect();
         let asr = asr_with(&sents, 2700);
         let segs = plan("10:00 a\n05:00 b\n20:00 c\n30:00 d", &asr);
-        assert!(segs.iter().all(|s| s.hints.is_empty()), "应走窗口兜底: {segs:?}");
+        assert!(
+            segs.iter().all(|s| s.hints.is_empty()),
+            "应走窗口兜底: {segs:?}"
+        );
     }
 }

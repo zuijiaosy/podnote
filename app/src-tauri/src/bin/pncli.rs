@@ -5,7 +5,9 @@
 //   pncli tts <note.json> [voice]   朗读合成:分段调 qwen3-tts-flash,产物写 ./tts-out/
 // 复用仓库根 data/<slug>.asr.json 缓存与 notes/ 输出约定
 use anyhow::{bail, Context, Result};
-use app_lib::pipeline::{agent, asr, chapters, correct, glossary, note, resolve, summarize, tts, vocab};
+use app_lib::pipeline::{
+    agent, asr, chapters, correct, glossary, note, resolve, summarize, tts, vocab,
+};
 use std::fs;
 use std::path::Path;
 
@@ -271,10 +273,12 @@ fn cmd_correct(args: &[String]) -> Result<()> {
 
 /// 应用数据目录(与 tauri identifier com.podnote.app 一致);PN_DATA_DIR 可覆盖
 fn app_data_dir() -> std::path::PathBuf {
-    std::env::var("PN_DATA_DIR").map(Into::into).unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        Path::new(&home).join("Library/Application Support/com.podnote.app")
-    })
+    std::env::var("PN_DATA_DIR")
+        .map(Into::into)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            Path::new(&home).join("Library/Application Support/com.podnote.app")
+        })
 }
 
 /// 读库里一期的 meta + 转写结果(只读,不碰库)
@@ -297,7 +301,12 @@ fn cmd_chapters(id: Option<&String>) -> Result<()> {
     let ids: Vec<String> = if id == "all" {
         let mut v: Vec<String> = fs::read_dir(app_data_dir().join("asr"))?
             .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from))
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()?
+                    .strip_suffix(".json")
+                    .map(String::from)
+            })
             .collect();
         v.sort();
         v
@@ -305,7 +314,9 @@ fn cmd_chapters(id: Option<&String>) -> Result<()> {
         vec![id.clone()]
     };
     for id in ids {
-        let Ok((meta, asr_result)) = load_library_episode(&id) else { continue };
+        let Ok((meta, asr_result)) = load_library_episode(&id) else {
+            continue;
+        };
         let total = chapters::asr_duration(&asr_result);
         let segs = chapters::plan(&meta.shownotes, &asr_result);
         let src = if segs.is_empty() {
@@ -315,10 +326,21 @@ fn cmd_chapters(id: Option<&String>) -> Result<()> {
         } else {
             "窗口"
         };
-        println!("{id} {:>4} 分钟 {:>2} 章 [{src}] {}", total / 60, segs.len(), meta.title.chars().take(30).collect::<String>());
+        println!(
+            "{id} {:>4} 分钟 {:>2} 章 [{src}] {}",
+            total / 60,
+            segs.len(),
+            meta.title.chars().take(30).collect::<String>()
+        );
         if ids_verbose() {
             for s in &segs {
-                println!("    {:>5}-{:<5} {:>3}min {}", s.start, s.end, (s.end - s.start) / 60, s.hints.join(" / ").chars().take(60).collect::<String>());
+                println!(
+                    "    {:>5}-{:<5} {:>3}min {}",
+                    s.start,
+                    s.end,
+                    (s.end - s.start) / 60,
+                    s.hints.join(" / ").chars().take(60).collect::<String>()
+                );
             }
         }
     }

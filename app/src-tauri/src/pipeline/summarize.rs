@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::asr;
 use super::chapters::{self, Segment};
 use super::llm::{self, user_message};
-use super::note::{self, parse_json, parse_note, to_anyhow, Chapter, Note, ParseError, Point, Quote, Resource};
+use super::note::{
+    self, parse_json, parse_note, to_anyhow, Chapter, Note, ParseError, Point, Quote, Resource,
+};
 use super::resolve::EpisodeMeta;
 
 pub use super::llm::LlmConfig;
@@ -128,7 +130,8 @@ pub async fn summarize(
         progress(&format!("{n} 字"));
     };
     retry(|| async {
-        let out = llm::stream_chat(client, cfg, system, &[user_message(&prompt)], &on_delta).await?;
+        let out =
+            llm::stream_chat(client, cfg, system, &[user_message(&prompt)], &on_delta).await?;
         parse_note(&out).map_err(to_anyhow)
     })
     .await
@@ -157,8 +160,14 @@ async fn call_json<T: serde::de::DeserializeOwned>(
     on_delta: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<T> {
     retry(|| async {
-        let out =
-            llm::stream_chat(client, cfg, SYSTEM_PROMPT, &[user_message(prompt)], on_delta).await?;
+        let out = llm::stream_chat(
+            client,
+            cfg,
+            SYSTEM_PROMPT,
+            &[user_message(prompt)],
+            on_delta,
+        )
+        .await?;
         parse_json::<T>(&out).map_err(to_anyhow)
     })
     .await
@@ -247,13 +256,19 @@ pub fn build_chapter_prompt(
         .replace("{{title}}", &meta.title)
         .replace("{{index}}", &index.to_string())
         .replace("{{total}}", &total.to_string())
-        .replace("{{range}}", &format!("{}–{}", fmt_ts(seg.start), fmt_ts(seg.end)))
+        .replace(
+            "{{range}}",
+            &format!("{}–{}", fmt_ts(seg.start), fmt_ts(seg.end)),
+        )
         .replace("{{minutes}}", &minutes.to_string())
         .replace("{{hints}}", &hints)
         .replace("{{shownotes}}", or_none(&meta.shownotes))
         .replace("{{glossary}}", or_none(glossary))
         .replace("{{speakers}}", &speakers_text(speakers))
-        .replace("{{point_hint}}", &format!("本章约 {minutes} 分钟,一般 {lo}-{hi} 条"))
+        .replace(
+            "{{point_hint}}",
+            &format!("本章约 {minutes} 分钟,一般 {lo}-{hi} 条"),
+        )
         .replace("{{transcript}}", transcript)
 }
 
@@ -265,7 +280,10 @@ fn synthesis_inputs(chapters: &[(Segment, ChapterOut)]) -> (String, Vec<Quote>, 
         let mut s = format!("## 第 {} 章 [{}] {}", i + 1, fmt_ts(seg.start), c.title);
         for p in &c.points {
             let who = p.who.as_deref().unwrap_or("主播");
-            let q = p.q.as_deref().map(|q| format!("(问:{q})")).unwrap_or_default();
+            let q =
+                p.q.as_deref()
+                    .map(|q| format!("(问:{q})"))
+                    .unwrap_or_default();
             s.push_str(&format!("\n- [{}] {who}:{}{q} —— {}", p.ts, p.h, p.body));
         }
         ch_text.push(s);
@@ -275,7 +293,13 @@ fn synthesis_inputs(chapters: &[(Segment, ChapterOut)]) -> (String, Vec<Quote>, 
         .iter()
         .enumerate()
         .map(|(i, q)| {
-            format!("Q{} [{}] {}:{}", i + 1, q.ts, q.who.as_deref().unwrap_or("主播"), q.text)
+            format!(
+                "Q{} [{}] {}:{}",
+                i + 1,
+                q.ts,
+                q.who.as_deref().unwrap_or("主播"),
+                q.text
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -319,7 +343,10 @@ async fn summarize_chaptered(
     let chars = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let report = |c: usize| {
-        progress(&format!("第 {}/{total} 章 · {c} 字", done.load(Ordering::Relaxed)));
+        progress(&format!(
+            "第 {}/{total} 章 · {c} 字",
+            done.load(Ordering::Relaxed)
+        ));
     };
     report(0);
     let results: Vec<(usize, Result<ChapterOut>)> = stream::iter(segs.iter().cloned().enumerate())
@@ -338,7 +365,8 @@ async fn summarize_chaptered(
                 let prompt =
                     build_chapter_prompt(meta, glossary, speakers, &seg, i + 1, total, &transcript);
                 let on_delta = |d: &str| {
-                    let n = chars.fetch_add(d.chars().count(), Ordering::Relaxed) + d.chars().count();
+                    let n =
+                        chars.fetch_add(d.chars().count(), Ordering::Relaxed) + d.chars().count();
                     report(n);
                 };
                 let r = call_json::<ChapterOut>(client, cfg, &prompt, &on_delta).await;
@@ -393,7 +421,12 @@ fn assemble(
     // 金句只认候选编号:时间戳与原文来自逐章输出,汇总调用编不出新的
     let mut picked = std::collections::BTreeSet::new();
     for id in &syn.quote_ids {
-        if let Some(n) = id.trim().trim_start_matches(['Q', 'q']).parse::<usize>().ok() {
+        if let Some(n) = id
+            .trim()
+            .trim_start_matches(['Q', 'q'])
+            .parse::<usize>()
+            .ok()
+        {
             if (1..=cands.len()).contains(&n) {
                 picked.insert(n - 1);
             }
@@ -501,7 +534,11 @@ mod tests {
 
     #[test]
     fn chapter_prompt_fills_everything() {
-        let seg = Segment { start: 3600, end: 4500, hints: vec!["芯片之战".into()] };
+        let seg = Segment {
+            start: 3600,
+            end: 4500,
+            hints: vec!["芯片之战".into()],
+        };
         let sp: BTreeMap<String, String> = [("S1".to_string(), "张小珺".to_string())].into();
         let p = build_chapter_prompt(&meta(), "", &sp, &seg, 3, 8, "[1:00:05] S1: 问");
         assert!(p.contains("第 3 章 / 共 8 章"));
@@ -519,8 +556,10 @@ mod tests {
     #[test]
     fn speaker_samples_skip_opening_and_cap_per_label() {
         let sents: Vec<Value> = (0..40)
-            .map(|i| json!({"begin_time": i * 30_000, "end_time": i * 30_000 + 1000,
-                "speaker_id": i % 2, "text": format!("第{i}句,这是一句足够长的发言内容用来做样本")}))
+            .map(|i| {
+                json!({"begin_time": i * 30_000, "end_time": i * 30_000 + 1000,
+                "speaker_id": i % 2, "text": format!("第{i}句,这是一句足够长的发言内容用来做样本")})
+            })
             .collect();
         let asr = json!({"transcripts": [{"sentences": sents}]});
         let (opening, samples) = speaker_samples(&asr);
@@ -531,27 +570,53 @@ mod tests {
     }
 
     fn pt(ts: &str, h: &str) -> Point {
-        Point { ts: ts.into(), t: 0, who: Some("甲".into()), q: None, h: h.into(), body: "b".into() }
+        Point {
+            ts: ts.into(),
+            t: 0,
+            who: Some("甲".into()),
+            q: None,
+            h: h.into(),
+            body: "b".into(),
+        }
     }
     fn qt(ts: &str, text: &str) -> Quote {
-        Quote { ts: ts.into(), t: 0, who: None, text: text.into() }
+        Quote {
+            ts: ts.into(),
+            t: 0,
+            who: None,
+            text: text.into(),
+        }
     }
 
     #[test]
     fn assemble_picks_only_candidate_quotes_sorts_and_dedups() {
-        let s1 = Segment { start: 0, end: 600, hints: vec!["开场;细节".into()] };
-        let s2 = Segment { start: 600, end: 1300, hints: vec![] };
+        let s1 = Segment {
+            start: 0,
+            end: 600,
+            hints: vec!["开场;细节".into()],
+        };
+        let s2 = Segment {
+            start: 600,
+            end: 1300,
+            hints: vec![],
+        };
         let c1 = ChapterOut {
             title: String::new(),
             points: vec![pt("05:00", "b"), pt("01:00", "a")],
             quotes: vec![qt("02:00", "甲说")],
-            resources: vec![Resource { name: "Cosmos".into(), note: "一".into() }],
+            resources: vec![Resource {
+                name: "Cosmos".into(),
+                note: "一".into(),
+            }],
         };
         let c2 = ChapterOut {
             title: "第二章标题".into(),
             points: vec![pt("12:00", "c")],
             quotes: vec![qt("15:00", "乙说")],
-            resources: vec![Resource { name: " cosmos ".into(), note: "二".into() }],
+            resources: vec![Resource {
+                name: " cosmos ".into(),
+                note: "二".into(),
+            }],
         };
         let syn = SynthesisOut {
             tldr: "总结".into(),
@@ -560,7 +625,10 @@ mod tests {
         };
         let cands = vec![qt("02:00", "甲说"), qt("15:00", "乙说")];
         let n = assemble(vec![(s1, c1), (s2, c2)], BTreeMap::new(), syn, cands);
-        assert_eq!(n.points.iter().map(|p| p.h.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(
+            n.points.iter().map(|p| p.h.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
         assert_eq!(n.points[2].t, 720);
         assert_eq!(n.quotes.len(), 1);
         assert_eq!(n.quotes[0].text, "乙说");

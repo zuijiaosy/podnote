@@ -2233,7 +2233,9 @@ pub fn sync_subscription_episodes(
             .max()
         {
             if max_pub > sub.last_pub.as_str() {
-                store.set_last_pub(&sub.pid, max_pub).map_err(|e| e.to_string())?;
+                store
+                    .set_last_pub(&sub.pid, max_pub)
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
@@ -2311,7 +2313,10 @@ pub fn start_sub_poller(app: AppHandle) {
                             .notification()
                             .builder()
                             .title("订阅有更新")
-                            .body(format!("发现 {} 集新单集,打开 Podnote 选择要同步的", pending.len()))
+                            .body(format!(
+                                "发现 {} 集新单集,打开 Podnote 选择要同步的",
+                                pending.len()
+                            ))
                             .show();
                     }
                     last_seen = eids;
