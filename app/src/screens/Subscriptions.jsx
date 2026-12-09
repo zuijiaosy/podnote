@@ -1,5 +1,5 @@
 // 订阅 — 独立屏:节目增删与手动检查是日常操作,不和"配好就不再来"的设置混住
-// 自动处理的开关(策略)留在设置页,这里只陈述它的状态
+// 自动检查的开关(策略)留在设置页,这里只陈述它的状态;检查只读不花钱,同步需用户在弹层确认
 import { useState } from "react";
 import { Button, FieldRow, Input } from "../components/core.jsx";
 import { StatusLabel } from "../components/instrument.jsx";
@@ -34,7 +34,7 @@ export function Subscriptions({
     setCheckMsg("");
     try {
       const n = await onCheck();
-      setCheckMsg(n > 0 ? `发现 ${n} 集新单集，已自动处理` : "没有新单集");
+      setCheckMsg(n > 0 ? `发现 ${n} 集新单集，请在弹层里选择要同步的` : "没有新单集");
     } catch (e) {
       setCheckMsg(String(e));
     } finally {
@@ -63,7 +63,7 @@ export function Subscriptions({
           boxSizing: "border-box", display: "flex", flexDirection: "column",
         }}>
           {subs.length === 0 && (
-            <FieldRow title="还没有订阅" hint="添加节目后，新单集会自动出现在磁带架上" />
+            <FieldRow title="还没有订阅" hint="添加节目后，有新单集会先问你，选中的才转写" />
           )}
           {subs.map((s) => (
             <FieldRow key={s.pid} title={s.title}
@@ -86,8 +86,8 @@ export function Subscriptions({
               </Button>
             </div>
           </FieldRow>
-          <FieldRow title="立即检查" hint={checkMsg || "现在就查一遍更新；新单集会自动处理，消耗 API 额度"} last>
-            <Button variant="knob" size="sm" onClick={check} disabled={checking}>
+          <FieldRow title="立即检查" hint={checkMsg || "现在就查一遍更新，不花钱；发现新单集由你挑选后才转写"} last>
+            <Button variant="secondary" size="sm" onClick={check} disabled={checking}>
               {checking ? "检查中…" : "检查"}
             </Button>
           </FieldRow>

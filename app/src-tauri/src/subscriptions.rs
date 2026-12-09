@@ -61,6 +61,18 @@ impl SubStore {
     }
 }
 
+/// 检查发现、等用户确认的新单集。检查只读节目页不花钱;用户勾选后才入库跑管线
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingEpisode {
+    pub pid: String,
+    pub show: String,
+    pub eid: String,
+    pub title: String,
+    pub pub_date: String,
+    pub duration_sec: u64,
+}
+
 /// 甄别新单集:晚于基线、可播放、未在库中;按发布时间从旧到新返回
 /// (ISO 串同格式,字典序即时间序)
 pub fn pick_new(

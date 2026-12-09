@@ -6,6 +6,7 @@ import { Empty } from "./screens/Empty.jsx";
 import { AddFlow } from "./screens/AddFlow.jsx";
 import { Settings } from "./screens/Settings.jsx";
 import { Subscriptions } from "./screens/Subscriptions.jsx";
+import { SubUpdates } from "./screens/SubUpdates.jsx";
 import { DemoApp } from "./screens/DemoApp.jsx";
 import { inTauri, mockMode, api, toMediaUrl, uiStatus, uiStatusLabel, STAGE_ZH } from "./lib/backend.js";
 import { extractPeaks } from "./lib/audio.js";
@@ -70,12 +71,15 @@ function LiveApp() {
   const [subs, setSubs] = useState([]);
   const refreshSubs = useCallback(() => api.getSubscriptions().then(setSubs), []);
 
-  // 订阅自动入库/订阅表变化 → 刷新磁带架与订阅列表
+  // 订阅入库/订阅表变化 → 刷新磁带架与订阅列表
+  // 后台轮询只检查不同步:发现新单集弹层询问,用户勾选的才转写(花钱必须显式触发)
+  const [subPending, setSubPending] = useState(null); // PendingEpisode[] | null
   useEffect(() => {
     refreshSubs();
-    let un;
+    let un, un2;
     api.onSubscriptionsChanged(() => { refresh(); refreshSubs(); }).then((u) => (un = u));
-    return () => un?.();
+    api.onSubscriptionUpdates((items) => { if (items?.length) setSubPending(items); }).then((u) => (un2 = u));
+    return () => { un?.(); un2?.(); };
   }, [refresh, refreshSubs]);
 
   useEffect(() => {
@@ -561,11 +565,14 @@ function LiveApp() {
   };
   const addSub = async (url) => { await api.addSubscription(url); refreshSubs(); };
   const removeSub = async (pid) => { await api.removeSubscription(pid); refreshSubs(); };
+  const syncSubs = async (picked) => {
+    await api.syncSubscriptionEpisodes(subPending, picked);
+    setSubPending(null);
+  };
   const checkSubs = async () => {
-    const n = await api.checkSubscriptions();
-    refresh();
-    refreshSubs();
-    return n;
+    const items = await api.checkSubscriptions();
+    if (items.length) setSubPending(items);
+    return items.length;
   };
   const saveKeys = async ({ asrKey, llmKey, tavilyKey }) => {
     await api.setKeys(asrKey, llmKey, tavilyKey);
@@ -779,6 +786,14 @@ function LiveApp() {
           }
         }}
       />
+      {subPending && !adding && (
+        <SubUpdates
+          items={subPending}
+          onSync={syncSubs}
+          onIgnore={() => syncSubs([])}
+          onLater={() => setSubPending(null)}
+        />
+      )}
       {adding && (
         <AddFlow
           act={addAct} stages={addStages} url={addUrl} errMessage={addErr}

@@ -14,7 +14,7 @@ use crate::library::{ensure_dir, episode_id, short_date, EpisodeRecord, Library}
 use crate::pipeline::{
     agent, asr, correct, glossary, llm, note, resolve, summarize, tavily, tts, upload, vocab,
 };
-use crate::subscriptions::{pick_new, SubStore, Subscription};
+use crate::subscriptions::{pick_new, PendingEpisode, SubStore, Subscription};
 
 /// 密钥内存缓存:启动时读一次,运行期零钥匙串访问
 /// (钥匙串弹窗会阻塞主线程;dev 构建每次重编译签名变化还会反复弹窗)
@@ -2160,13 +2160,13 @@ pub fn remove_subscription(app: AppHandle, pid: String) -> Result<(), String> {
     Ok(())
 }
 
-/// 手动"立即检查";返回新增单集数
+/// 检查订阅更新:只读节目页,不入库、不转写、不推进基线;返回待用户确认的新单集
 #[tauri::command]
-pub async fn check_subscriptions(app: AppHandle) -> Result<u32, String> {
+pub async fn check_subscriptions(app: AppHandle) -> Result<Vec<PendingEpisode>, String> {
     check_all_subscriptions(&app).await
 }
 
-async fn check_all_subscriptions(app: &AppHandle) -> Result<u32, String> {
+async fn check_all_subscriptions(app: &AppHandle) -> Result<Vec<PendingEpisode>, String> {
     if app
         .state::<AppState>()
         .checking_subs
@@ -2181,10 +2181,10 @@ async fn check_all_subscriptions(app: &AppHandle) -> Result<u32, String> {
     result
 }
 
-async fn do_check_subscriptions(app: &AppHandle) -> Result<u32, String> {
+async fn do_check_subscriptions(app: &AppHandle) -> Result<Vec<PendingEpisode>, String> {
     let client = app.state::<AppState>().client.clone();
     let store = sub_store(app);
-    let mut added: u32 = 0;
+    let mut pending: Vec<PendingEpisode> = Vec::new();
     let mut errs: Vec<String> = Vec::new();
     for sub in store.list() {
         let feed = match resolve::resolve_podcast(&client, &sub.pid).await {
@@ -2199,65 +2199,103 @@ async fn do_check_subscriptions(app: &AppHandle) -> Result<u32, String> {
             let lib = state.lib.lock().unwrap();
             pick_new(&feed.episodes, &sub.last_pub, |eid| lib.get(eid).is_some())
         };
-        // 无论管线成败都推进基线:失败的单集在架上手动重试,不反复重发
-        if let Some(max_pub) = feed.episodes.iter().map(|e| e.pub_date.as_str()).max() {
-            if max_pub > sub.last_pub.as_str() {
-                let _ = store.set_last_pub(&sub.pid, max_pub);
-            }
-        }
-        for e in fresh {
-            let rec = EpisodeRecord {
-                id: e.eid.clone(),
-                url: format!("https://www.xiaoyuzhoufm.com/episode/{}", e.eid),
-                show: feed.title.clone(),
-                title: e.title.clone(),
-                date: short_date(&e.pub_date),
-                duration_sec: e.duration.unwrap_or(0),
-                source: "podcast".into(),
-                status: "queued".into(),
-                err_stage: None,
-                err_message: None,
-                read_at: None,
-            };
-            {
-                let state = app.state::<AppState>();
-                let lib = state.lib.lock().unwrap();
-                if lib.upsert(rec).is_err() {
-                    continue;
-                }
-            }
-            let _ = app.emit("subscriptions-changed", ());
-            // 串行跑管线:转写有并发上限,也避免多集同时占用带宽
-            run_pipeline(app.clone(), e.eid.clone(), false).await;
-            added += 1;
-            let status = {
-                let state = app.state::<AppState>();
-                let lib = state.lib.lock().unwrap();
-                lib.get(&e.eid).map(|r| r.status)
-            };
-            let body = match status.as_deref() {
-                Some("ready") => format!("笔记已就绪:{}", e.title),
-                _ => format!("处理失败,可在磁带架重试:{}", e.title),
-            };
-            let _ = app
-                .notification()
-                .builder()
-                .title(format!("{} 更新了", feed.title))
-                .body(body)
-                .show();
-        }
+        pending.extend(fresh.into_iter().map(|e| PendingEpisode {
+            pid: sub.pid.clone(),
+            show: feed.title.clone(),
+            eid: e.eid,
+            title: e.title,
+            pub_date: e.pub_date,
+            duration_sec: e.duration.unwrap_or(0),
+        }));
     }
-    let _ = app.emit("subscriptions-changed", ());
-    if added == 0 && !errs.is_empty() {
+    if pending.is_empty() && !errs.is_empty() {
         return Err(errs.join("\n"));
     }
-    Ok(added)
+    Ok(pending)
 }
 
-/// 订阅轮询:启动 15 秒后查一次,此后每 30 分钟一次;设置里可关
+/// 用户确认后同步:`items` 是本次提示给用户的全部新单集,`picked` 是勾选要转写的 eid。
+/// 提示过的单集都推进基线(没勾的视为跳过,以后不再提示);勾选的入库并在后台串行跑管线。
+/// 返回排队数
+#[tauri::command]
+pub fn sync_subscription_episodes(
+    app: AppHandle,
+    items: Vec<PendingEpisode>,
+    picked: Vec<String>,
+) -> Result<u32, String> {
+    let store = sub_store(&app);
+    let subs = store.list();
+    for sub in &subs {
+        if let Some(max_pub) = items
+            .iter()
+            .filter(|e| e.pid == sub.pid)
+            .map(|e| e.pub_date.as_str())
+            .max()
+        {
+            if max_pub > sub.last_pub.as_str() {
+                store.set_last_pub(&sub.pid, max_pub).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let mut queued: Vec<PendingEpisode> = Vec::new();
+    for e in items.into_iter().filter(|e| picked.contains(&e.eid)) {
+        let rec = EpisodeRecord {
+            id: e.eid.clone(),
+            url: format!("https://www.xiaoyuzhoufm.com/episode/{}", e.eid),
+            show: e.show.clone(),
+            title: e.title.clone(),
+            date: short_date(&e.pub_date),
+            duration_sec: e.duration_sec,
+            source: "podcast".into(),
+            status: "queued".into(),
+            err_stage: None,
+            err_message: None,
+            read_at: None,
+        };
+        let state = app.state::<AppState>();
+        let lib = state.lib.lock().unwrap();
+        // 提示之后用户可能已手动添加过同一集:不重复入库、不重复花钱
+        if lib.get(&e.eid).is_some() || lib.upsert(rec).is_err() {
+            continue;
+        }
+        queued.push(e);
+    }
+    let _ = app.emit("subscriptions-changed", ());
+    let n = queued.len() as u32;
+    if !queued.is_empty() {
+        tauri::async_runtime::spawn(async move {
+            // 串行跑管线:转写有并发上限,也避免多集同时占用带宽
+            for e in queued {
+                run_pipeline(app.clone(), e.eid.clone(), false).await;
+                let status = {
+                    let state = app.state::<AppState>();
+                    let lib = state.lib.lock().unwrap();
+                    lib.get(&e.eid).map(|r| r.status)
+                };
+                let body = match status.as_deref() {
+                    Some("ready") => format!("笔记已就绪:{}", e.title),
+                    _ => format!("处理失败,可在磁带架重试:{}", e.title),
+                };
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title(format!("{} 更新了", e.show))
+                    .body(body)
+                    .show();
+            }
+            let _ = app.emit("subscriptions-changed", ());
+        });
+    }
+    Ok(n)
+}
+
+/// 订阅轮询:启动 15 秒后查一次,此后每 30 分钟一次;设置里可关。
+/// 只检查不同步——发现新单集经 "subscription-updates" 事件交给前端询问用户,
+/// 同一批单集只提示一次(用户点「稍后」后不每 30 分钟反复打扰)
 pub fn start_sub_poller(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
+        let mut last_seen: Vec<String> = Vec::new();
         loop {
             let auto = {
                 let state = app.state::<AppState>();
@@ -2265,7 +2303,19 @@ pub fn start_sub_poller(app: AppHandle) {
                 load_settings(&lib).sub_auto
             };
             if auto {
-                let _ = check_all_subscriptions(&app).await;
+                if let Ok(pending) = check_all_subscriptions(&app).await {
+                    let eids: Vec<String> = pending.iter().map(|e| e.eid.clone()).collect();
+                    if !pending.is_empty() && eids != last_seen {
+                        let _ = app.emit("subscription-updates", &pending);
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("订阅有更新")
+                            .body(format!("发现 {} 集新单集,打开 Podnote 选择要同步的", pending.len()))
+                            .show();
+                    }
+                    last_seen = eids;
+                }
             }
             tokio::time::sleep(Duration::from_secs(30 * 60)).await;
         }

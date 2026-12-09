@@ -72,6 +72,14 @@ let subs = [
   { pid: "mock-pid-1", title: "代码电台", lastPub: "2026-06-09T14:02:10.100Z" },
   { pid: "mock-pid-2", title: "深水区访谈", lastPub: "2026-07-06T10:00:00.000Z" },
 ];
+// 订阅更新:检查只返回待确认的新单集;确认/忽略过的不再出现(对应真后端推进基线)
+let pendingSeen = new Set();
+const MOCK_FEED = [
+  { pid: "mock-pid-1", show: "代码电台", eid: "mock-sub-43", title: "EP43 模拟新单集(订阅发现)", pubDate: "2026-07-10T08:00:00.000Z", durationSec: 3600 },
+  { pid: "mock-pid-2", show: "深水区访谈", eid: "mock-sub-88", title: "第 88 期:模拟一集你可能不想听的", pubDate: "2026-07-11T08:00:00.000Z", durationSec: 5100 },
+];
+const mockPending = () => MOCK_FEED.filter((e) =>
+  subs.some((s) => s.pid === e.pid) && !pendingSeen.has(e.eid) && !records.some((r) => r.id === e.eid));
 // 问答:当前内容版本 + 预置一轮旧版记录(transcriptHash 不同 → 自测"内容已更新"分隔线)
 const QA_REV = { transcriptHash: "mock-t2", noteHash: "mock-n2", promptVersion: "qa-1", model: "grok-4.5", protocol: "openai-responses" };
 const qaStore = {
@@ -258,14 +266,21 @@ export const mockApi = {
   },
   checkSubscriptions: async () => {
     await sleep(800);
-    const id = `mock-sub-${++seq}`;
+    return mockPending();
+  },
+  syncSubscriptionEpisodes: async (items, picked) => {
+    pendingSeen = new Set([...pendingSeen, ...items.map((e) => e.eid)]);
+    const chosen = items.filter((e) => picked.includes(e.eid) && !records.some((r) => r.id === e.eid));
     records = [
-      { id, url: `https://mock/e/${id}`, show: "代码电台", title: "EP43 模拟新单集(订阅自动发现)", date: "07-10", durationSec: 3600, status: "queued", readAt: null },
+      ...chosen.map((e) => ({
+        id: e.eid, url: `https://mock/e/${e.eid}`, show: e.show, title: e.title,
+        date: e.pubDate.slice(5, 10), durationSec: e.durationSec, status: "queued", readAt: null,
+      })),
       ...records,
     ];
     emit("subscriptions-changed", null);
-    simulatePipeline(id);
-    return 1;
+    chosen.forEach((e) => simulatePipeline(e.eid));
+    return chosen.length;
   },
   // ===== 单集问答:canned 流式回答;预置一轮旧 revision 记录,自测"内容已更新"分隔线 =====
   askEpisode: async (id, question, history, cite, onEvent) => {
@@ -379,5 +394,11 @@ export const mockApi = {
   onProgress: (cb) => on("pipeline-progress", cb),
   onAudioProgress: (cb) => on("audio-progress", cb),
   onSubscriptionsChanged: (cb) => on("subscriptions-changed", cb),
+  onSubscriptionUpdates: (cb) => {
+    const un = on("subscription-updates", cb);
+    // 模拟启动后台轮询:稍后推一批待确认的新单集
+    setTimeout(() => { const p = mockPending(); if (p.length) emit("subscription-updates", p); }, 1500);
+    return un;
+  },
   onTtsProgress: (cb) => on("tts-progress", cb),
 };

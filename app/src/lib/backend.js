@@ -93,14 +93,18 @@ const realApi = {
   getSubscriptions: () => invoke("get_subscriptions"),
   addSubscription: (url) => invoke("add_subscription", { url }),
   removeSubscription: (pid) => invoke("remove_subscription", { pid }),
-  /** 手动检查订阅更新;返回新增单集数 */
+  /** 检查订阅更新(只读不花钱);返回待确认的新单集 [{pid, show, eid, title, pubDate, durationSec}] */
   checkSubscriptions: () => invoke("check_subscriptions"),
+  /** 用户确认后同步:items = 本次提示的全部新单集(都推进基线),picked = 勾选要转写的 eid;返回排队数 */
+  syncSubscriptionEpisodes: (items, picked) => invoke("sync_subscription_episodes", { items, picked }),
   /** 订阅管线进度;返回取消函数 */
   onProgress: (cb) => listen("pipeline-progress", (e) => cb(e.payload)),
   /** 订阅音频下载进度 {id, pct} */
   onAudioProgress: (cb) => listen("audio-progress", (e) => cb(e.payload)),
   /** 订阅表或自动入库有变化 */
   onSubscriptionsChanged: (cb) => listen("subscriptions-changed", () => cb()),
+  /** 后台轮询发现新单集,待用户确认 [PendingEpisode] */
+  onSubscriptionUpdates: (cb) => listen("subscription-updates", (e) => cb(e.payload)),
   /** 朗读合成进度 {id, status, done, total, detail} */
   onTtsProgress: (cb) => listen("tts-progress", (e) => cb(e.payload)),
 };

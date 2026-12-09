@@ -71,6 +71,7 @@ pub fn run() {
             commands::add_subscription,
             commands::remove_subscription,
             commands::check_subscriptions,
+            commands::sync_subscription_episodes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

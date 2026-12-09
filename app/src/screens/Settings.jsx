@@ -305,8 +305,8 @@ export function Settings({
             <Lever on={!!view.exportWikilinks} onChange={(on) => onChangeField({ exportWikilinks: on })} />
           </FieldRow>
           <FieldRow
-            title="订阅自动处理"
-            hint="新单集自动转写并生成笔记,每 30 分钟查一次 · 消耗你的 API 额度"
+            title="订阅自动检查"
+            hint="启动后与每 30 分钟查一次更新，不花钱；发现新单集先问你，勾选的才转写"
           >
             <Lever on={!!view.subAuto} onChange={(on) => onChangeField({ subAuto: on })} />
           </FieldRow>
