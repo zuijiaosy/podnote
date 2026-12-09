@@ -21,6 +21,19 @@ pub struct Note {
     /// 会议专用:行动项(谁、做什么、什么时候)
     #[serde(default)]
     pub actions: Vec<ActionItem>,
+    /// 分章生成的章节(长播客);单次生成的笔记为空,前端与 markdown 只在非空时分章渲染
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+}
+
+/// 章节:只是时间轴上的分组标记,points 仍平铺(分块 key point-<i> 不变);
+/// 属于某章 = t 落在 [本章 t, 下一章 t)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chapter {
+    pub ts: String,
+    #[serde(default)]
+    pub t: u64,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +52,9 @@ pub struct Point {
     pub t: u64,
     #[serde(default)]
     pub who: Option<String>,
+    /// 访谈类:这段在回答什么问题(提问者是访谈的骨架,不能丢)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
     pub h: String,
     pub body: String,
 }
@@ -78,8 +94,8 @@ impl std::fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
-/// 容忍代码围栏与前后杂讯:取首个 { 到末个 } 之间解析
-pub fn parse_note(raw: &str) -> Result<Note, ParseError> {
+/// 容忍代码围栏与前后杂讯:取首个 { 到末个 } 之间解析成任意结构
+pub fn parse_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, ParseError> {
     let err = |message: String| ParseError {
         message,
         raw: raw.to_string(),
@@ -91,15 +107,30 @@ pub fn parse_note(raw: &str) -> Result<Note, ParseError> {
         .rfind('}')
         .filter(|&e| e > start)
         .ok_or_else(|| err("LLM 输出里没找到 JSON 对象".into()))?;
-    let mut note: Note = serde_json::from_str(&raw[start..=end])
-        .map_err(|e| err(format!("笔记 JSON 解析失败: {e}")))?;
+    serde_json::from_str(&raw[start..=end]).map_err(|e| err(format!("笔记 JSON 解析失败: {e}")))
+}
+
+pub fn parse_note(raw: &str) -> Result<Note, ParseError> {
+    let mut note: Note = parse_json(raw)?;
+    finalize(&mut note);
+    Ok(note)
+}
+
+/// 由 ts 派生 t,并按时间排序(LLM 偶尔乱序,阅读井与波形锚点都按时间读)
+pub fn finalize(note: &mut Note) {
     for p in &mut note.points {
         p.t = ts_to_seconds(&p.ts);
     }
     for q in &mut note.quotes {
         q.t = ts_to_seconds(&q.ts);
     }
-    Ok(note)
+    for c in &mut note.chapters {
+        c.t = ts_to_seconds(&c.ts);
+    }
+    // 稳定排序:同一时间戳保持 LLM 给的先后
+    note.points.sort_by_key(|p| p.t);
+    note.quotes.sort_by_key(|q| q.t);
+    note.chapters.sort_by_key(|c| c.t);
 }
 
 pub fn note_to_markdown(meta: &EpisodeMeta, note: &Note) -> String {
@@ -136,14 +167,27 @@ pub fn note_to_markdown_opts(meta: &EpisodeMeta, note: &Note, wikilinks: bool) -
     }
     l.push("## 核心观点".into());
     l.push(String::new());
+    let chaptered = !note.chapters.is_empty();
+    let mut ch = 0usize;
     for p in &note.points {
+        // 分章笔记:进入新章节先出章标题,要点降一级
+        while ch < note.chapters.len() && note.chapters[ch].t <= p.t {
+            l.push(format!("### {} ({})", note.chapters[ch].title, note.chapters[ch].ts));
+            l.push(String::new());
+            ch += 1;
+        }
         let who = p
             .who
             .as_deref()
             .map(|w| format!(" · {w}"))
             .unwrap_or_default();
-        l.push(format!("### {}{} ({})", p.h, who, p.ts));
+        let hashes = if chaptered { "####" } else { "###" };
+        l.push(format!("{hashes} {}{} ({})", p.h, who, p.ts));
         l.push(String::new());
+        if let Some(q) = p.q.as_deref().filter(|q| !q.trim().is_empty()) {
+            l.push(format!("*问:{}*", q.trim()));
+            l.push(String::new());
+        }
         l.push(p.body.clone());
         l.push(String::new());
     }
@@ -235,9 +279,15 @@ pub fn replace_term(note: &mut Note, original: &str, corrected: &str) -> usize {
         }
     };
     apply(&mut note.tldr);
+    for c in &mut note.chapters {
+        apply(&mut c.title);
+    }
     for p in &mut note.points {
         apply(&mut p.h);
         apply(&mut p.body);
+        if let Some(q) = &mut p.q {
+            apply(q);
+        }
         if let Some(w) = &mut p.who {
             apply(w);
         }
@@ -346,6 +396,7 @@ mod tests {
                 ts: "01:00".into(),
                 t: 60,
                 who: Some("面筋".into()),
+                q: None,
                 h: "标题".into(),
                 body: "嘉宾提到面筋".into(),
             }],
@@ -366,6 +417,7 @@ mod tests {
                 what: "剪辑下期".into(),
                 due: None,
             }],
+            chapters: vec![],
         };
         let n = replace_term(&mut note, "面筋", "面基");
         assert_eq!(n, 10);
@@ -409,6 +461,33 @@ mod tests {
         assert!(md.contains("- [ ] 张三: 打包(下周三)"));
         assert!(md.contains("- [ ] 李四: 回归测试\n"));
         assert!(md.find("行动项").unwrap() < md.find("核心观点").unwrap());
+    }
+
+    #[test]
+    fn parse_sorts_points_and_markdown_renders_chapters_and_questions() {
+        let raw = r#"{"tldr":"t","points":[
+            {"ts":"12:00","who":"乙","h":"后","body":"b2"},
+            {"ts":"01:00","who":"甲","q":"为什么?","h":"前","body":"b1"}],
+          "quotes":[],"resources":[],"questions":[],
+          "chapters":[{"ts":"10:00","title":"第二章"},{"ts":"00:00","title":"第一章"}]}"#;
+        let n = parse_note(raw).unwrap();
+        assert_eq!(n.points[0].h, "前");
+        assert_eq!(n.chapters[0].title, "第一章");
+        assert_eq!(n.chapters[1].t, 600);
+        let meta = EpisodeMeta {
+            url: "https://x".into(), audio_url: String::new(), title: "T".into(),
+            podcast: "P".into(), shownotes: String::new(), duration: None, pub_date: None,
+        };
+        let md = note_to_markdown(&meta, &n);
+        let i1 = md.find("### 第一章 (00:00)").unwrap();
+        let i2 = md.find("#### 前 · 甲 (01:00)").unwrap();
+        let i3 = md.find("### 第二章 (10:00)").unwrap();
+        let i4 = md.find("#### 后 · 乙 (12:00)").unwrap();
+        assert!(i1 < i2 && i2 < i3 && i3 < i4, "{md}");
+        assert!(md.contains("*问:为什么?*"));
+        // 旧笔记(无章节)要点仍是 ###
+        let old = parse_note(r#"{"tldr":"t","points":[{"ts":"01:00","h":"x","body":"y"}],"quotes":[],"resources":[],"questions":[]}"#).unwrap();
+        assert!(note_to_markdown(&meta, &old).contains("### x (01:00)"));
     }
 
     #[test]

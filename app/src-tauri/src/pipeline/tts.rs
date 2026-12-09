@@ -28,6 +28,15 @@ pub fn note_segments(note: &serde_json::Value) -> Vec<(String, String)> {
         for (i, p) in points.iter().enumerate() {
             let h = p.get("h").and_then(|v| v.as_str()).unwrap_or("").trim();
             let body = p.get("body").and_then(|v| v.as_str()).unwrap_or("").trim();
+            // 访谈类要点带着问题读:开车时听不到问题,回答就没有着落
+            let q = p.get("q").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let owned;
+            let body = if q.is_empty() || body.is_empty() {
+                body
+            } else {
+                owned = format!("被问到:{q}。{body}");
+                owned.as_str()
+            };
             let text = if h.is_empty() {
                 body.to_string()
             } else if body.is_empty() {

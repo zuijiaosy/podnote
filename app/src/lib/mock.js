@@ -94,13 +94,13 @@ function pipeEmit(id, stage, status, detail = "") {
   emit("pipeline-progress", { id, stage, status, detail });
 }
 
-/** 模拟完整管线:五灯按真实节奏走,最后挂上 ep125 的笔记 */
+/** 模拟完整管线:五灯按真实节奏走,最后挂上 ep143 的分章笔记 */
 async function simulatePipeline(id) {
   const upd = (patch) => { records = records.map((r) => (r.id === id ? { ...r, ...patch } : r)); };
   upd({ status: "resolving" });
   pipeEmit(id, "RESOLVE", "processing");
   await sleep(700);
-  upd({ show: "模拟节目", title: "模拟单集:管线全流程演练", date: "07-10", durationSec: 4432 });
+  upd({ show: "模拟节目", title: "模拟单集:管线全流程演练", date: "07-10", durationSec: ep143.meta.durationSec });
   pipeEmit(id, "RESOLVE", "ready", "模拟单集");
   upd({ status: "transcribing" });
   for (let s = 0; s <= 2; s++) {
@@ -109,10 +109,17 @@ async function simulatePipeline(id) {
   }
   pipeEmit(id, "TRANSCRIBE", "ready", "00:06");
   upd({ status: "summarizing" });
-  pipeEmit(id, "SUMMARIZE", "processing", "1200 字");
-  await sleep(900);
+  // 长播客走分章生成:识别说话人 → 逐章并发 → 汇总,读数与 Rust summarize_chaptered 同形
+  pipeEmit(id, "SUMMARIZE", "processing", "识别说话人 · 共 4 章");
+  await sleep(500);
+  for (let k = 0; k <= 4; k++) {
+    pipeEmit(id, "SUMMARIZE", "processing", `第 ${k}/4 章 · ${k * 1800} 字`);
+    await sleep(350);
+  }
+  pipeEmit(id, "SUMMARIZE", "processing", "汇总全期 · 4 章");
+  await sleep(400);
   pipeEmit(id, "SUMMARIZE", "ready");
-  notes[id] = { ...ep125, meta: { ...ep125.meta, title: "模拟单集:管线全流程演练" } };
+  notes[id] = { ...structuredClone(ep143), meta: { ...ep143.meta, title: "模拟单集:管线全流程演练" } };
   upd({ status: "ready" });
   pipeEmit(id, "READY", "ready");
 }

@@ -2019,7 +2019,6 @@ async fn run_pipeline(app: AppHandle, id: String, force_note: bool) {
     // --- SUMMARIZE ---
     set_status(&app, &id, "summarizing");
     emit(&app, &id, "SUMMARIZE", "processing", "");
-    let timed = asr::to_timed_text(&asr_result);
     // 频道纠正词表注入 prompt:历史划词纠正过的词,笔记直出正词
     let glossary_text = {
         let state = app.state::<AppState>();
@@ -2029,14 +2028,8 @@ async fn run_pipeline(app: AppHandle, id: String, force_note: bool) {
     };
     let app3 = app.clone();
     let id3 = id.clone();
-    let progress = move |chars: usize| {
-        emit(
-            &app3,
-            &id3,
-            "SUMMARIZE",
-            "processing",
-            &format!("{chars} 字"),
-        );
+    let progress = move |detail: &str| {
+        emit(&app3, &id3, "SUMMARIZE", "processing", detail);
     };
     let kind = if is_file {
         summarize::Kind::Meeting
@@ -2048,7 +2041,7 @@ async fn run_pipeline(app: AppHandle, id: String, force_note: bool) {
         &llm,
         kind,
         &meta,
-        &timed,
+        &asr_result,
         &glossary_text,
         &progress,
     )

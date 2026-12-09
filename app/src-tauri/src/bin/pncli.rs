@@ -5,7 +5,7 @@
 //   pncli tts <note.json> [voice]   朗读合成:分段调 qwen3-tts-flash,产物写 ./tts-out/
 // 复用仓库根 data/<slug>.asr.json 缓存与 notes/ 输出约定
 use anyhow::{bail, Context, Result};
-use app_lib::pipeline::{agent, asr, correct, note, resolve, summarize, tts, vocab};
+use app_lib::pipeline::{agent, asr, chapters, correct, glossary, note, resolve, summarize, tts, vocab};
 use std::fs;
 use std::path::Path;
 
@@ -269,6 +269,102 @@ fn cmd_correct(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 应用数据目录(与 tauri identifier com.podnote.app 一致);PN_DATA_DIR 可覆盖
+fn app_data_dir() -> std::path::PathBuf {
+    std::env::var("PN_DATA_DIR").map(Into::into).unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        Path::new(&home).join("Library/Application Support/com.podnote.app")
+    })
+}
+
+/// 读库里一期的 meta + 转写结果(只读,不碰库)
+fn load_library_episode(id: &str) -> Result<(resolve::EpisodeMeta, serde_json::Value)> {
+    let root = app_data_dir();
+    let meta: resolve::EpisodeMeta = serde_json::from_str(
+        &fs::read_to_string(root.join("meta").join(format!("{id}.json")))
+            .with_context(|| format!("库里没有这期的 meta: {id}"))?,
+    )?;
+    let asr_result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.join("asr").join(format!("{id}.json")))
+            .with_context(|| format!("库里没有这期的转写: {id}"))?,
+    )?;
+    Ok((meta, asr_result))
+}
+
+/// 切章预演(不花钱):pncli chapters <单集id|all>
+fn cmd_chapters(id: Option<&String>) -> Result<()> {
+    let id = id.context("用法: pncli chapters <单集id|all>")?;
+    let ids: Vec<String> = if id == "all" {
+        let mut v: Vec<String> = fs::read_dir(app_data_dir().join("asr"))?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from))
+            .collect();
+        v.sort();
+        v
+    } else {
+        vec![id.clone()]
+    };
+    for id in ids {
+        let Ok((meta, asr_result)) = load_library_episode(&id) else { continue };
+        let total = chapters::asr_duration(&asr_result);
+        let segs = chapters::plan(&meta.shownotes, &asr_result);
+        let src = if segs.is_empty() {
+            "单次生成"
+        } else if segs.iter().any(|s| !s.hints.is_empty()) {
+            "shownotes"
+        } else {
+            "窗口"
+        };
+        println!("{id} {:>4} 分钟 {:>2} 章 [{src}] {}", total / 60, segs.len(), meta.title.chars().take(30).collect::<String>());
+        if ids_verbose() {
+            for s in &segs {
+                println!("    {:>5}-{:<5} {:>3}min {}", s.start, s.end, (s.end - s.start) / 60, s.hints.join(" / ").chars().take(60).collect::<String>());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ids_verbose() -> bool {
+    std::env::var("PN_VERBOSE").is_ok()
+}
+
+/// 用库里的转写重新生成笔记,写到指定文件(不覆盖库里的笔记):pncli renote <单集id> <输出.json>
+async fn cmd_renote(id: Option<&String>, out: Option<&String>) -> Result<()> {
+    let (id, out) = match (id, out) {
+        (Some(i), Some(o)) => (i, o),
+        _ => bail!("用法: pncli renote <单集id> <输出.json>"),
+    };
+    let (meta, asr_result) = load_library_episode(id)?;
+    let entries = glossary::load(&app_data_dir());
+    let gl = glossary::render_for_prompt(&glossary::for_show(&entries, &meta.podcast));
+    let kind = if meta.podcast == "会议" {
+        summarize::Kind::Meeting
+    } else {
+        summarize::Kind::Podcast
+    };
+    let t0 = std::time::Instant::now();
+    let n = summarize::summarize(
+        &reqwest::Client::new(),
+        &llm_from_env(),
+        kind,
+        &meta,
+        &asr_result,
+        &gl,
+        &|d| eprint!("\r[llm] {d}          "),
+    )
+    .await?;
+    eprintln!("\n用时 {:.0}s", t0.elapsed().as_secs_f64());
+    let doc = serde_json::json!({
+        "meta": { "url": meta.url, "podcast": meta.podcast, "title": meta.title,
+                  "durationSec": meta.duration, "pubDate": meta.pub_date },
+        "note": n,
+    });
+    fs::write(out, serde_json::to_string_pretty(&doc)?)?;
+    println!("已写入 {out}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -279,6 +375,8 @@ async fn main() -> Result<()> {
         Some("research") => return cmd_research(&args[1..]).await,
         Some("research-blocks") => return cmd_research_blocks(&args[1..]).await,
         Some("correct") => return cmd_correct(&args[1..]),
+        Some("chapters") => return cmd_chapters(args.get(1)),
+        Some("renote") => return cmd_renote(args.get(1), args.get(2)).await,
         _ => {}
     }
     let url = args.into_iter().next().context(
@@ -320,16 +418,15 @@ async fn main() -> Result<()> {
     };
 
     println!("== 3/3 生成笔记 ==");
-    let timed = asr::to_timed_text(&asr_result);
     let n = match summarize::summarize(
         &client,
         &llm,
         summarize::Kind::Podcast,
         &meta,
-        &timed,
+        &asr_result,
         "",
-        &|chars| {
-            print!("\r[llm] {chars} chars   ");
+        &|detail| {
+            print!("\r[llm] {detail}      ");
         },
     )
     .await

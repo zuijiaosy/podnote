@@ -1,7 +1,7 @@
 // 右侧主视图:LCD 机读屏抬头 + 阅读井(笔记/字幕双 tab) + 播放器(磁带机走带台/玻璃悬浮胶囊)
 // 宪法 v4「双皮肤仪器」;who 归属为宪法 v2 修正新增
 // 划词纠正:选中可疑词 → 浮层核实(LLM+搜索) → 确认替换全文;纠正过的词虚线下划线可溯源
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Checkbox, Input, Segmented } from "../components/core.jsx";
 import { StatusLabel, IndicatorLight, Timestamp, Waveform } from "../components/instrument.jsx";
 import { Transcript } from "./Transcript.jsx";
@@ -85,7 +85,7 @@ function blockData(note, id) {
   // sec 只给引用卡片的时间戳回跳用;块级核查的 BlockInput 不认这个字段,多带无害
   if (m[1] === "point") {
     const p = note.points[i];
-    return p && { text: `${p.h}。${p.body}`, who: p.who ?? "", ts: p.ts ?? "", sec: p.t };
+    return p && { text: `${p.h}。${p.q ? `(问:${p.q})` : ""}${p.body}`, who: p.who ?? "", ts: p.ts ?? "", sec: p.t };
   }
   if (m[1] === "quote") {
     const q = note.quotes[i];
@@ -260,6 +260,38 @@ function SectionHead({ idx, title }) {
   );
 }
 
+/** 分章笔记:要点下标 → 从这条开始的章节(章节只是时间轴分组,points 仍平铺;
+    章内没有要点的章节不出标题,旧笔记没有 chapters 字段时返回空表) */
+function chapterStarts(note) {
+  const chs = note?.chapters ?? [];
+  const pts = note?.points ?? [];
+  const map = new Map();
+  chs.forEach((c, k) => {
+    const end = chs[k + 1]?.t ?? Infinity;
+    const i = pts.findIndex((p) => (p.t ?? 0) >= (c.t ?? 0) && (p.t ?? 0) < end);
+    if (i >= 0 && !map.has(i)) map.set(i, c);
+  });
+  return map;
+}
+
+/** 章节标题:比区块标题(SectionHead)低一级,时间码可回跳 */
+function ChapterHead({ ch, first, active, onSeek }) {
+  return (
+    <div style={{
+      marginTop: first ? 20 : 40, paddingTop: first ? 0 : 14,
+      borderTop: first ? "none" : "1px solid var(--line-faint)",
+      display: "flex", alignItems: "baseline", gap: 10, minWidth: 0,
+    }}>
+      <Timestamp time={ch.ts} active={active} onSeek={onSeek} />
+      <span style={{
+        fontFamily: "var(--font-ui)", fontSize: "var(--text-base)",
+        fontWeight: "var(--weight-display)", color: "var(--dim)",
+        letterSpacing: "var(--tracking-display)", minWidth: 0,
+      }}>{ch.title}</span>
+    </div>
+  );
+}
+
 function Console({ ep, onToggleRead, tts, onToggleTts, onCycleTtsRate, onToggleQa }) {
   const ttsLabel = tts?.gen?.error ? "朗读失败 · 重试"
     : tts?.waiting ? (tts?.gen ? `合成中 ${tts.gen.done + 1}/${tts.gen.total}` : "等待合成…")
@@ -317,7 +349,8 @@ function Console({ ep, onToggleRead, tts, onToggleTts, onCycleTtsRate, onToggleQ
 
 /** 结构目录:从 points 直接派生的零成本导航(宽窗贴在阅读井右缘)。
     行点击滚到对应笔记块;时间码点击回跳播放器;播放位置所在章节亮信号橙。 */
-function Toc({ points, playSec, onSeekSec }) {
+function Toc({ points, chapters, playSec, onSeekSec }) {
+  const starts = chapterStarts({ points, chapters });
   const active = playSec > 0 ? points.reduce((acc, p, i) => ((p.t ?? 0) <= playSec ? i : acc), -1) : -1;
   // 手动算 scrollTop 滚阅读井:锚点 offsetParent 就是滚动容器(position relative)
   const jump = (i) => {
@@ -336,8 +369,15 @@ function Toc({ points, playSec, onSeekSec }) {
     }}>
       <StatusLabel tone="dim" style={{ padding: "0 0 6px 10px" }}>结构</StatusLabel>
       {points.map((p, i) => (
+        <Fragment key={i}>
+        {starts.has(i) && (
+          <div title={starts.get(i).title} style={{
+            padding: i === 0 ? "0 8px 2px 10px" : "10px 8px 2px 10px",
+            fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: "var(--weight-medium)",
+            color: "var(--dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+          }}>{starts.get(i).title}</div>
+        )}
         <div
-          key={i}
           role="button"
           title={p.h}
           onClick={() => jump(i)}
@@ -365,6 +405,7 @@ function Toc({ points, playSec, onSeekSec }) {
             overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
           }}>{p.h}</span>
         </div>
+        </Fragment>
       ))}
     </div>
   );
@@ -462,6 +503,7 @@ function ReaderTabs({ ep, playFrac, onSeekFrac, transcript, onLoadTranscript, tt
       {tab === "notes" && wide && points.length >= 3 && (
         <Toc
           points={points}
+          chapters={ep.note?.chapters ?? []}
           playSec={playFrac * ep.durationSec}
           onSeekSec={(sec) => onSeekFrac(sec / ep.durationSec)}
         />
@@ -577,6 +619,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
     : {});
   /** 纠正标记:文本统一经 Marked 渲染;搜索时叠加命中词反色 */
   const M = (text) => <Marked text={text} corrections={corrections} query={query} />;
+  const chStarts = useMemo(() => chapterStarts(note), [note]);
 
   // ===== 井内搜索:按块收集命中(顺序与渲染顺序一致),findCur 变化滚到命中块并 flash =====
   const findKeys = useMemo(() => {
@@ -586,7 +629,7 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
     if (has(note.tldr)) keys.push("tldr");
     decisions.forEach((d, i) => { if (has(d)) keys.push(`dec-${i}`); });
     actions.forEach((a, i) => { if (has(a.who, a.what, a.due)) keys.push(`act-${i}`); });
-    note.points.forEach((p, i) => { if (has(p.h, p.body, p.who)) keys.push(`point-${i}`); });
+    note.points.forEach((p, i) => { if (has(p.h, p.q, p.body, p.who)) keys.push(`point-${i}`); });
     note.quotes.forEach((x, i) => { if (has(x.text, x.who)) keys.push(`quote-${i}`); });
     note.resources.forEach((r, i) => { if (has(r.name, r.note)) keys.push(`res-${i}`); });
     note.questions.forEach((x, i) => { if (has(x)) keys.push(`q-${i}`); });
@@ -855,7 +898,12 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
 
         <SectionHead idx={secIdx()} title={meeting ? "议题与讨论" : "核心观点"} />
         {note.points.map((p, i) => (
-          <div key={i} data-tts={`point-${i}`} data-block={`point-${i}`} data-find={`point-${i}`} style={{
+          <Fragment key={i}>
+          {chStarts.has(i) && (
+            <ChapterHead ch={chStarts.get(i)} first={i === 0}
+              active={playFrac > 0 && isActive(chStarts.get(i).t ?? 0)} onSeek={mkSeek(chStarts.get(i).t ?? 0)} />
+          )}
+          <div data-tts={`point-${i}`} data-block={`point-${i}`} data-find={`point-${i}`} style={{
             position: "relative",
             display: "flex", flexDirection: "column", gap: 8,
             borderRadius: "var(--radius)",
@@ -874,11 +922,18 @@ function Reader({ ep, playFrac, onSeekFrac, ttsSeg, corrections, onResearchTerm,
               }}>{M(p.h)}</span>
               <Who name={p.who} />
             </div>
+            {p.q && (
+              <div style={{
+                fontFamily: "var(--font-sans)", fontSize: "var(--text-sm)",
+                color: "var(--dim)", lineHeight: "var(--leading-note)", textWrap: "pretty",
+              }}>问 · {M(p.q)}</div>
+            )}
             <div style={{
               fontFamily: "var(--font-sans)", fontSize: "var(--text-base)",
               color: "var(--ink)", lineHeight: "var(--leading-note)", textWrap: "pretty",
             }}>{M(p.body)}</div>
           </div>
+          </Fragment>
         ))}
 
         {note.quotes.length > 0 && <SectionHead idx={secIdx()} title="值得记住的话" />}
